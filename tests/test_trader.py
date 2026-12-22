@@ -1,5 +1,6 @@
 import json
 from datetime import date, timedelta
+import random
 from http.cookiejar import CookieJar
 from pathlib import Path
 import tempfile
@@ -10,6 +11,7 @@ from urllib.request import HTTPCookieProcessor, Request, build_opener
 from unittest.mock import patch
 
 import app
+import github_workspace as gh
 import research as r
 import storage as s
 
@@ -27,8 +29,9 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(m['during'],{'mfe':5,'mae':2,'bars':1})
         self.assertEqual(m['after'],{'mfe':11,'mae':1,'bars':1})
 
-    def test_scan_short_inputs_are_safe_and_demo_is_deterministic(self):
-        bars=r.sample('SPY'); self.assertEqual(bars,r.sample('SPY'))
+    def test_scan_short_inputs_are_safe(self):
+        rng=random.Random(21)
+        bars=[dict(open=100,high=105,low=90,close=rng.uniform(93,103),volume=250000) for i in range(400)]
         for n in (0,49,50,51,52,53,55,60,200,203,208,209,261,365,400):
             self.assertIsInstance(r.scans(bars[:n]),list)
 
@@ -76,19 +79,36 @@ class ApiTests(unittest.TestCase):
             raw=response.read()
             return json.loads(raw) if response.headers.get_content_type()=='application/json' else raw.decode('utf-8-sig')
 
-    def test_demo_scan_verify_and_experiment(self):
-        c=self.client(); self.assertTrue(self.call(c,'session')['demo'])
-        dash=self.call(c,'dashboard'); self.assertEqual(dash['pnl'],12840)
-        out=self.call(c,'scan',{'symbols':'SPY AAPL NVDA'}); self.assertEqual(out['checked'],3)
+    def test_auth_first_and_scanner_uses_only_imported_data(self):
+        c=self.client(); self.assertIsNone(self.call(c,'session')['name'])
+        self.call(c,'dashboard',code=401)
+        self.call(c,'signup',{'name':'scanner','password':'scanner-test-password','capital':25000})
+        dash=self.call(c,'dashboard'); self.assertEqual((dash['pnl'],dash['closed'],dash['equity']),(0,0,25000)); self.assertEqual(dash['signals'],[])
+        self.assertEqual(self.call(c,'history?symbol=SPY')['bars'],[])
+        self.assertEqual(self.call(c,'chain?symbol=SPY').get('rows',[]),[])
+        candles='date,open,high,low,close,volume\n'+'\n'.join(f'{date(2026,1,1)+timedelta(days=i)},100,105,95,101,250000' for i in range(90))
+        self.call(c,'import',{'symbol':'SPY','csv':candles})
+        out=self.call(c,'scan',{'symbols':'SPY AAPL NVDA','date':'2026-03-31'}); self.assertEqual(out['checked'],1)
         self.assertEqual(self.call(c,'scan_runs')[0]['id'],out['id'])
-        m=self.call(c,'manual_signal',{'strategy':'trend','symbol':'SPY','side':'Long','date':'2026-08-03','price':90,'note':'Paper observation'})
+        m=self.call(c,'manual_signal',{'strategy':'trend','symbol':'SPY','side':'Long','date':'2026-02-03','price':100,'note':'Paper observation'})
         self.call(c,'signal',{'id':m['id'],'status':'Missed','note':''},400)
         self.call(c,'signal',{'id':m['id'],'status':'Missed','note':'Was asleep'})
         self.assertEqual(self.call(c,'review')['missed'][0]['metrics']['after']['bars'],5)
-        ex=self.call(c,'experiment',{'delta':10,'hold':10,'cost_bps':5}); self.assertEqual(ex['results'][0]['n'],28)
-        self.assertGreater(len(ex['windows']),0)
-        for w in ex['windows']: self.assertGreater(w['train']['n'],2)
-        self.assertIn(ex['id'],self.call(c,'export?kind=experiments'))
+        self.call(c,'experiment',{'delta':10,'hold':10,'cost_bps':5},400)
+
+    def test_portfolio_isolation_and_rename(self):
+        c=self.client(); self.call(c,'signup',{'name':'portfolio','password':'portfolio-test-pass'})
+        p=self.call(c,'portfolio',{'name':'Options research','capital':25000}); pid=p['id']
+        self.assertEqual(self.call(c,'dashboard?portfolio='+pid)['equity'],25000)
+        self.call(c,'portfolio',{'portfolio':pid,'action':'rename','name':'Options and stocks'})
+        self.assertEqual(self.call(c,'portfolios')[1]['name'],'Options and stocks')
+        t=self.call(c,'trade',{'portfolio':pid,'symbol':'AAPL','side':'Long','entry':100,'stop':95,'target':110,'qty':5})
+        self.assertEqual(self.call(c,'trades'),[])
+        self.assertEqual(self.call(c,'trades?portfolio='+pid)[0]['id'],t['id'])
+        self.call(c,'close',{'id':t['id'],'price':105},404)
+        self.call(c,'close',{'id':t['id'],'portfolio':pid,'price':105})
+        self.assertEqual(self.call(c,'dashboard')['pnl'],0)
+        self.assertGreater(self.call(c,'dashboard?portfolio='+pid)['pnl'],0)
 
     def test_isolation_paper_fills_and_account_errors(self):
         a,b=self.client(),self.client()
@@ -106,7 +126,7 @@ class ApiTests(unittest.TestCase):
         self.assertFalse(any(v['version']=='2.0' for v in self.call(b,'strategies')))
 
     def test_options_lifecycle_and_admin_backfill(self):
-        c=self.client(); self.call(c,'session'); chain=self.call(c,'chain?symbol=SPY'); self.assertEqual(chain['source'],'Synthetic demo'); self.assertEqual(len(chain['rows']),22)
+        c=self.client(); self.call(c,'signup',{'name':'options','password':'options-test-password'})
         expiry=(date.today()+timedelta(days=30)).isoformat(); book=self.call(c,'option',{'symbol':'SPY','legs':[{'qty':-1,'right':'P','expiry':expiry,'premium':2,'strike':100}]})
         self.assertEqual(book['opening_cash'],200)
         self.call(c,'lifecycle',{'id':book['id'],'leg':0,'event':'Expire','spot':98},400)
@@ -118,6 +138,38 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(action['after']['pnl'],60)
         edit=self.call(admin,'admin',{'action':'correct','reason':'Correct exit','id':action['after']['id'],'exit':104})
         self.assertEqual(edit['before']['pnl'],60); self.assertEqual(edit['after']['pnl'],80)
+
+
+    def test_encrypted_github_setup_sync_and_restore(self):
+        class FakeGitHub:
+            blob=None
+            revision=0
+            def __init__(self,token): pass
+            def entry(self): return {'sha':str(self.revision)} if self.blob else None
+            def read(self,entry): return self.blob
+            def write(self,data,sha=None):
+                self.assert_revision(sha)
+                FakeGitHub.blob=data; FakeGitHub.revision+=1
+                return str(self.revision)
+            def assert_revision(self,sha):
+                if sha!=(str(self.revision) if self.blob else None): raise AssertionError('Wrong revision')
+        with tempfile.TemporaryDirectory(dir=s.ROOT/'tests') as a, tempfile.TemporaryDirectory(dir=s.ROOT/'tests') as b, patch.object(gh,'GitHub',FakeGitHub), patch.dict('os.environ',{'TRADER_ADMIN_PASSWORD':'','TRADER_ADMIN_SECOND_PASSWORD':''}):
+            with patch.object(s,'DATA',Path(a)):
+                s.init()
+                with s.db() as c:
+                    result=gh.setup(c,'fake_token','','primary-long-test','secondary-long-test','create')
+                key=result['key']; self.assertNotIn(b'primary-long-test',FakeGitHub.blob)
+                with s.db() as c: s.put(c,'admin','portfolios',{'name':'Research','capital':5000},'default')
+                with s.db() as c: self.assertIn('saved',gh.sync(c)['message'])
+                FakeGitHub.revision+=1
+                with s.db() as c, self.assertRaisesRegex(ValueError,'another installation'): gh.sync(c)
+            with patch.object(s,'DATA',Path(b)):
+                s.init()
+                with s.db() as c: gh.setup(c,'fake_token',key,'','','restore')
+                with s.db() as c:
+                    self.assertTrue(s.verify(c.execute("SELECT password FROM accounts WHERE name='admin'").fetchone()[0],'primary-long-test'))
+                    self.assertEqual(s.get(c,'admin','portfolios','default')['capital'],5000)
+                    self.assertEqual(c.execute('SELECT COUNT(*) FROM sessions').fetchone()[0],0)
 
 
 if __name__=='__main__': unittest.main()

@@ -41,25 +41,30 @@ def init():
         CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,owner TEXT NOT NULL,expires TEXT NOT NULL,demo INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS records(owner TEXT NOT NULL,kind TEXT NOT NULL,id TEXT NOT NULL,body TEXT NOT NULL, PRIMARY KEY(owner,kind,id));
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);''')
+        # Remove only obsolete anonymous demo records, never named workspaces.
+        c.execute("DELETE FROM sessions WHERE demo=1")
+        c.execute("DELETE FROM records WHERE owner LIKE 'demo:%'")
         secret,second=os.getenv('TRADER_ADMIN_PASSWORD'),os.getenv('TRADER_ADMIN_SECOND_PASSWORD')
         if secret and second and len(secret)>=12 and len(second)>=12 and secret!=second and not c.execute("SELECT 1 FROM accounts WHERE name='admin'").fetchone():
             c.execute('INSERT INTO accounts(name,password,admin,second) VALUES(?,?,1,?)',('admin',password_hash(secret),password_hash(second)))
 
 def token_digest(token): return hashlib.sha256(token.encode()).hexdigest()
 
-def make_session(c,owner=None):
-    token=secrets.token_urlsafe(32); demo=owner is None
-    owner=owner or 'demo:'+secrets.token_hex(16)
-    expires=(datetime.now(timezone.utc)+timedelta(days=14 if demo else 0,hours=0 if demo else 12)).isoformat(timespec='seconds')
+def make_session(c,owner):
+    token=secrets.token_urlsafe(32)
+    expires=(datetime.now(timezone.utc)+timedelta(hours=12)).isoformat(timespec='seconds')
     c.execute('DELETE FROM sessions WHERE expires<?',(now(),))
-    c.execute('INSERT INTO sessions VALUES(?,?,?,?)',(token_digest(token),owner,expires,demo))
-    return token,(owner,demo,False)
+    c.execute('INSERT INTO sessions VALUES(?,?,?,0)',(token_digest(token),owner,expires))
+    return token
 
 def session(c,token):
     if not token: return None
-    r=c.execute('SELECT s.*, a.admin,a.disabled FROM sessions s LEFT JOIN accounts a ON a.name=s.owner WHERE s.token=? AND expires>?',(token_digest(token),now())).fetchone()
-    if r and not r['disabled']: return r['owner'],bool(r['demo']),bool(r['admin'])
-    return None
+    r=c.execute('SELECT s.owner,a.admin FROM sessions s JOIN accounts a ON a.name=s.owner WHERE s.token=? AND s.expires>? AND s.demo=0 AND a.disabled=0',(token_digest(token),now())).fetchone()
+    return (r['owner'],bool(r['admin'])) if r else None
+
+def ledger(c,owner,kind,portfolio):
+    return [r for r in records(c,owner,kind) if r.get('portfolio','default')==portfolio]
+
 
 def put(c,owner,kind,body,id=None):
     id=id or secrets.token_hex(8)

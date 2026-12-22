@@ -2,7 +2,7 @@
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import csv
-from datetime import date, timedelta
+from datetime import date
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
@@ -19,6 +19,7 @@ from urllib.parse import urlsplit, parse_qs
 import research as r
 import storage as s
 from broker import MarketGateway
+import github_workspace as gh
 
 CAT={x[0]:{'key':x[0],'name':x[1],'source':x[2],'rule':x[3],'version':'1.0','screen':not x[3].startswith('Manual:')} for x in r.CATALOG}
 BROKER=MarketGateway()
@@ -57,9 +58,9 @@ def candles(rows):
         by[b['date']]=b
     return [by[k] for k in sorted(by)]
 
-def history(c,owner,demo,sym):
+def history(c,owner,sym):
     item=s.get(c,owner,'history',sym)
-    return (item['bars'],item['source']) if item else (r.sample(sym),'Synthetic demo') if demo else ([], 'No history')
+    return (item['bars'],item['source']) if item else ([], 'No history')
 
 def versions(c,owner): return list(CAT.values())+s.records(c,owner,'versions')
 
@@ -67,38 +68,34 @@ def make_signal(c,owner,sym,key,direction,day,price,rule,source,regime):
     id=f'{key}:{sym}:{direction}:{day}'
     return s.get(c,owner,'signals',id) or s.put(c,owner,'signals',dict(symbol=sym,strategy=key,name=CAT[key]['name'],version='1.0',side=direction,date=day,price=price,rule=rule,source=source,regime=regime,status='Review',note=''),id)
 
-def seed(c,owner):
-    if s.get(c,owner,'prefs','demo'): return
-    for sym,key,d,rule in [('NVDA','trend','Long','50 SMA retracement'),('AAPL','base','Long','Consolidation near resistance'),('TSLA','bmr','Short','Upper band rejection'),('AMD','fs','Long','Failed break below support'),('META','smr','Long','Lower band + stochastic turn')]:
-        make_signal(c,owner,sym,key,d,'2026-12-18',r.SYMBOLS[sym][0],rule,'Illustrative demo','Bullish')
-    for i in range(28):
-        sym=list(r.SYMBOLS)[i%len(r.SYMBOLS)]; bars=r.sample(sym); start=225+i*5
-        entry=bars[start]['close']; sign=1 if i%5 else -1; qty=math.floor(700/(entry*.028)); stop=entry*(1-sign*.028)
-        # Illustration journal reconciles to its own fills; the dashboard's fixture chart is separate.
-        pnl_list=[325,-213,580,142,-336,720,362,115,-190,482,290,545,-230,310,812,-110,469,378,-248,695,718,266,354,-120,425,568,720,253]
-        factor=12840/sum(pnl_list)
-        pnl=round(pnl_list[i]*factor,2) if i<27 else round(12840-sum(round(x*factor,2) for x in pnl_list[:27]),2)
-        s.put(c,owner,'trades',dict(symbol=sym,strategy='trend' if i%2 else 'fs',version='1.0',side='Long' if sign==1 else 'Short',date=bars[start]['date'],exit_date=bars[start+3]['date'],entry=entry,stop=stop,target=entry+sign*abs(entry-stop)*2,qty=qty,requested=qty,exit=round(entry+sign*pnl/qty,6),pnl=pnl,status='Closed',note='Illustrative journal entry',source='Synthetic demo',regime=r.regime(r.sample('SPY')[:start+1]),fees=0,sector=r.SYMBOLS[sym][1]))
-    s.put(c,owner,'prefs',{'created':s.now()},'demo')
+def portfolios(c,owner):
+    default=s.get(c,owner,'portfolios','default') or {'id':'default','name':'Main portfolio','capital':100000}
+    return [default]+[p for p in s.records(c,owner,'portfolios') if p['id']!='default']
 
-def dashboard(c,owner,demo):
-    trades=s.records(c,owner,'trades'); signals=s.records(c,owner,'signals'); out=[t for t in trades if t['status']=='Closed']; ordered=sorted(out,key=lambda t:t['exit_date']); eq=[100000]
+
+def active_portfolio(c,owner,key):
+    row=next((p for p in portfolios(c,owner) if p['id']==(key or 'default')),None)
+    if not row: raise LookupError('Portfolio not found in this workspace')
+    return row
+
+
+def dashboard(c,owner,key):
+    portfolio=active_portfolio(c,owner,key); capital=portfolio['capital']
+    trades=s.ledger(c,owner,'trades',key); signals=s.records(c,owner,'signals'); out=[t for t in trades if t['status']=='Closed']; ordered=sorted(out,key=lambda t:t['exit_date']); eq=[capital]
     for t in ordered: eq.append(round(eq[-1]+t['pnl'],2))
-    illustrative=demo and len(trades)==28 and all(t['source']=='Synthetic demo' for t in trades)
-    if illustrative: eq=r.equity_demo()
     wins=sum(t['pnl']>0 for t in out)
     open_trades=[t for t in trades if t['status']=='Open']
     exposure=sum(abs(t['entry']*t['qty']) for t in open_trades)
     risks=sum(abs(t['entry']-t['stop'])*t['qty'] for t in open_trades)
-    benchmark,_=history(c,owner,demo,'SPY')
-    return dict(equity=round(eq[-1],2),curve=eq,illustrative=illustrative,dates=([b['date'] for b in r.sample('SPY')[-len(eq):]] if illustrative else (['Starting balance']+[t['exit_date'] for t in ordered])),pnl=round(eq[-1]-100000,2),win=round(100*wins/len(out),1) if out else None,closed=len(out),open=len(open_trades),risk=round(risks,2),exposure=round(exposure,2),signals=signals[:80],regime='Bullish' if illustrative else r.regime(benchmark),strategies=sum(t['screen'] for t in CAT.values()),option_books=len(s.records(c,owner,'option')),broker=BROKER.status,connected=BROKER.connected)
+    benchmark,_=history(c,owner,'SPY')
+    return dict(equity=round(eq[-1],2),capital=capital,curve=eq,portfolio=portfolio,dates=['Starting balance']+[t['exit_date'] for t in ordered],pnl=round(eq[-1]-capital,2),win=round(100*wins/len(out),1) if out else None,closed=len(out),open=len(open_trades),risk=round(risks,2),exposure=round(exposure,2),signals=signals[:80],regime=r.regime(benchmark),strategies=sum(t['screen'] for t in CAT.values()),option_books=len(s.ledger(c,owner,'option',key)),broker=BROKER.status,connected=BROKER.connected)
 
-def prepare(c,owner,demo,data,backfill=False):
+def prepare(c,owner,key,data,backfill=False):
     sym=symbol(data.get('symbol')); direction=data.get('side'); sign=side(direction)
     entry,stop,target=(number(data.get(k),.000001) for k in ('entry','stop','target'))
     if not sign*(entry-stop)>0 or not sign*(target-entry)>0: raise ValueError('Stop and target must sit on opposite, correct sides of entry')
     risk=number(data.get('risk_pct',1),.01,10); lev=number(data.get('buying_power',1),1,4)
-    metrics=dashboard(c,owner,False); equity=max(0,metrics['equity'])
+    metrics=dashboard(c,owner,key); equity=max(0,metrics['equity'])
     slip=number(data.get('slippage_bps',2),0,1000)/10000
     bid=number(data.get('bid') or entry,.000001); ask=number(data.get('ask') or entry,.000001)
     if bid>ask: raise ValueError('Bid cannot exceed ask')
@@ -111,24 +108,24 @@ def prepare(c,owner,demo,data,backfill=False):
     qty=min(requested,liquidity) if not backfill else requested
     when=iso(data.get('date') or s.day())
     if when>s.day() or (not backfill and when!=s.day()): raise ValueError('Only admins can backfill past dates; future entries are not supported')
-    key=text(data.get('strategy'),50) or 'manual'; version=text(data.get('version'),24) or '1.0'
-    if key!='manual' and not any(v['key']==key and v['version']==version for v in versions(c,owner)): raise ValueError('Unknown strategy version')
-    spy,_=history(c,owner,demo,'SPY')
-    return dict(symbol=sym,side=direction,strategy=key,version=version,entry=fill,planned=entry,stop=stop,target=target,qty=qty,requested=requested,recommended=size,fees=fees,status='Open',date=when,source='Admin backfill' if backfill else 'Paper simulation',note=text(data.get('note')),risk_pct=risk,buying_power=lev,sector=text(data.get('sector'),45) or r.SYMBOLS.get(sym,('', 'Unknown'))[1],regime=r.regime([b for b in spy if b['date']<when]),assumptions=dict(bid=bid,ask=ask,slippage_bps=slip*10000,liquidity=liquidity),created=s.now())
+    strategy=text(data.get('strategy'),50) or 'manual'; version=text(data.get('version'),24) or '1.0'
+    if strategy!='manual' and not any(v['key']==strategy and v['version']==version for v in versions(c,owner)): raise ValueError('Unknown strategy version')
+    spy,_=history(c,owner,'SPY')
+    return dict(symbol=sym,side=direction,strategy=strategy,version=version,portfolio=key,entry=fill,planned=entry,stop=stop,target=target,qty=qty,requested=requested,recommended=size,fees=fees,status='Open',date=when,source='Admin backfill' if backfill else 'Paper simulation',note=text(data.get('note')),risk_pct=risk,buying_power=lev,sector=text(data.get('sector'),45) or r.SECTORS.get(sym,'Unknown'),regime=r.regime([b for b in spy if b['date']<when]),assumptions=dict(bid=bid,ask=ask,slippage_bps=slip*10000,liquidity=liquidity),created=s.now())
 
-def optimize(c,owner,demo,data):
+def optimize(c,owner,portfolio,data):
     key=text(data.get('strategy'),50); ver=text(data.get('version'),24) or '1.0'; hold=integer(data.get('hold',10),2,60); cost=number(data.get('cost_bps',5),0,1000); delta=number(data.get('delta',10),1,80)/100
     capital=number(data.get('capital',100000),100,100000000); margin_risk=number(data.get('margin_risk',1),.01,10); margin_rate=number(data.get('margin_rate',7),0,100); borrow_rate=number(data.get('borrow_rate',3),0,100)
     selected=[]; missing=0
-    for t in s.records(c,owner,'trades'):
+    for t in s.ledger(c,owner,'trades',portfolio):
         if t['status']!='Closed' or (key and (t['strategy']!=key or t['version']!=ver)): continue
-        bars,source=history(c,owner,demo,t['symbol']); bars=[b for b in bars if b['date']>t['date']][:hold]
+        bars,source=history(c,owner,t['symbol']); bars=[b for b in bars if b['date']>t['date']][:hold]
         if len(bars)!=hold: missing+=1; continue
         risk=abs(t['entry']-t['stop']); sign=side(t['side']); distance=abs(t['target']-t['entry']); entry=t['entry']
         if not risk: continue
         outcomes=[r.bracket(bars,sign,entry,t['stop'],entry+sign*distance*k,entry*cost/10000+(t['fees']+t.get('exit_fees',0))/t['qty'],hold) for k in (1-delta,1,1+delta)]
         selected.append(dict(id=t['id'],date=t['date'],end=bars[-1]['date'],regime=t['regime'],values=[x['pnl']/risk for x in outcomes],source=source,entry=entry,risk=risk,side=sign,pnl=outcomes[1]['pnl'],bars=outcomes[1]['bars']))
-    if not selected: raise ValueError('No eligible closed trades with a complete bar window. Import history or use the demo.')
+    if not selected: raise ValueError('No eligible closed trades with a complete bar window. Import history for the traded tickers.')
     selected.sort(key=lambda t:t['date']); days=sorted({x['date'] for x in selected}); windows=[]
     def stats(rows,i):
         return dict(n=len(rows),avg=round(mean(x['values'][i] for x in rows),3),win=round(100*sum(x['values'][i]>0 for x in rows)/len(rows),1)) if rows else dict(n=0,avg=None,win=None)
@@ -136,21 +133,7 @@ def optimize(c,owner,demo,data):
         end=min(len(days),start+max(1,len(days)//5)); train=[x for x in selected if x['end']<days[start]]; test=[x for x in selected if x['date'] in days[start:end]]
         if len(train)<3 or not test: continue
         best=max((1,0,2),key=lambda j:stats(train,j)['avg']); windows.append(dict(start=days[start],end=days[end-1],choice=best,train=stats(train,best),test=stats(test,best),baseline=stats(test,1)))
-    return s.put(c,owner,'experiments',dict(name=text(data.get('name'),80) or 'Take-profit sensitivity',strategy=key or 'All equity strategies',version=ver,hold=hold,cost=cost,delta=delta,created=s.now(),missing=missing,samples=selected,windows=windows,margin=dict(capital=capital,risk_pct=margin_risk,apr=margin_rate,short_apr=borrow_rate,rows=r.margin_scenarios(selected,capital,margin_risk,margin_rate,borrow_rate)),results=[stats(selected,i) for i in range(3)],regimes={g:stats([x for x in selected if x['regime']==g],1) for g in sorted({x['regime'] for x in selected})}))
-
-def demo_chain(sym,expiry):
-    spot=r.SYMBOLS.get(sym,(100,''))[0]; base=round(spot/5)*5
-    today=date.today(); friday=today+timedelta(days=(4-today.weekday())%7+7)
-    dates=[(friday+timedelta(weeks=i)).strftime('%Y%m%d') for i in (0,1,2,4,8,12)]
-    expiry=expiry or dates[2]
-    if expiry not in dates: raise ValueError('Unknown demo expiration')
-    rows=[]
-    for i in range(-5,6):
-        k=max(1,base+i*5)
-        for right,sign in [('C',1),('P',-1)]:
-            intrinsic=max(0,sign*(spot-k)); mid=intrinsic+max(.28,spot*.023*math.exp(-abs(i)*.35)); rows.append(dict(strike=k,right=right,expiry=expiry,bid=round(mid*.975,2),ask=round(mid*1.025,2),delta=round(sign/(1+math.exp(sign*(k-spot)/max(7,spot*.05))),2),iv=round(.25+abs(i)*.012,3),bid_size=20,ask_size=20,quality='Synthetic'))
-    return dict(rows=rows,spot=spot,expiry=expiry,expiries=dates,source='Synthetic demo',status='Illustrative quotes · not market data',loading=False)
-
+    return s.put(c,owner,'experiments',dict(name=text(data.get('name'),80) or 'Take-profit sensitivity',strategy=key or 'All equity strategies',version=ver,hold=hold,cost=cost,delta=delta,created=s.now(),missing=missing,portfolio=portfolio,samples=selected,windows=windows,margin=dict(capital=capital,risk_pct=margin_risk,apr=margin_rate,short_apr=borrow_rate,rows=r.margin_scenarios(selected,capital,margin_risk,margin_rate,borrow_rate)),results=[stats(selected,i) for i in range(3)],regimes={g:stats([x for x in selected if x['regime']==g],1) for g in sorted({x['regime'] for x in selected})}))
 
 class Web(BaseHTTPRequestHandler):
     server_version='TraderLab'
@@ -169,6 +152,15 @@ class Web(BaseHTTPRequestHandler):
         self.end_headers()
         try: self.wfile.write(body)
         except (BrokenPipeError,ConnectionResetError): pass
+
+    def local_setup(self):
+        host=self.headers.get('Host','').split(':')[0].lower()
+        return (os.getenv('TRADER_LOCAL_SETUP','1')=='1' and self.client_address[0]=='127.0.0.1' and host in ('127.0.0.1','localhost')
+                and not any(self.headers.get(h) for h in ('Forwarded','X-Forwarded-For','X-Forwarded-Host')))
+
+    def session_info(self,who=None):
+        return {'name':who[0] if who else None,'admin':bool(who and who[1]),'setup_available':self.local_setup(),
+                'github_configured':gh.config_path().exists(),'github_required':os.getenv('TRADER_GITHUB_REQUIRED')=='1'}
 
     def do_GET(self): self.dispatch(False)
     def do_POST(self): self.dispatch(True)
@@ -190,12 +182,16 @@ class Web(BaseHTTPRequestHandler):
             token=self.cookie()
             with s.db() as c:
                 who=s.session(c,token)
-                if post and route in ('/api/login','/api/signup','/api/logout','/api/demo'):
+                if post and route in ('/api/login','/api/signup','/api/logout'):
                     user,new=self.auth(c,route,data,token); c.commit(); return self.reply(200,user,cookie=new)
                 if route=='/api/session' and not post:
-                    if not who and os.getenv('TRADER_DEMO_DEFAULT','1')=='1' and os.getenv('TRADER_ENABLE_DEMO','1')=='1':
-                        token_new,who=s.make_session(c); seed(c,who[0]); c.commit(); return self.reply(200,{'name':'Demo workspace','demo':True,'admin':False},cookie=token_new)
-                    return self.reply(200,{'name':('Demo workspace' if who[1] else who[0]),'demo':who[1],'admin':who[2]} if who else {'name':None})
+                    return self.reply(200,self.session_info(who))
+                if route=='/api/github-setup' and post:
+                    if not self.local_setup(): raise PermissionError('Use the launcher and open localhost to configure GitHub.')
+                    result=gh.setup(c,text(data.get('token'),255),text(data.get('key'),160),str(data.get('first','')),str(data.get('second','')),data.get('mode'))
+                    c.commit()
+                    return self.reply(200,result)
+
                 if not who: return self.reply(401,{'error':'Sign in to open a workspace'})
                 result=self.api(c,*who,route,data if post else q,post)
                 c.commit()
@@ -209,12 +205,9 @@ class Web(BaseHTTPRequestHandler):
             traceback.print_exc(); self.reply(500,{'error':'Request could not be completed'})
 
     def auth(self,c,route,data,token):
-        if route=='/api/demo':
-            if os.getenv('TRADER_ENABLE_DEMO','1')!='1': raise PermissionError('Demo mode is disabled')
-            new,who=s.make_session(c); seed(c,who[0]); return {'name':'Demo workspace','demo':True,'admin':False},new
         if route=='/api/logout':
             if token: c.execute('DELETE FROM sessions WHERE token=?',(s.token_digest(token),))
-            return {'name':None},''
+            return self.session_info(),''
         ip=self.client_address[0]; now=time.monotonic()
         with AUTH_LOCK:
             if len(ATTEMPTS)>=500: ATTEMPTS.clear()
@@ -224,48 +217,55 @@ class Web(BaseHTTPRequestHandler):
         name=text(data.get('name'),128).lower(); password=str(data.get('password','')); second=str(data.get('second',''))
         if not s.NAME.fullmatch(name) or not 1<=len(password)<=128 or len(second)>128: raise ValueError('Enter a valid username and password')
         signup=route=='/api/signup'
+        if os.getenv('TRADER_GITHUB_REQUIRED')=='1' and not gh.config_path().exists():
+            raise PermissionError('Set up the GitHub workspace on localhost before signing in or registering.')
         if signup:
             closed=c.execute("SELECT value FROM settings WHERE key='signup_closed'").fetchone()
             if (closed and closed[0]=='1') or os.getenv('TRADER_SIGNUP','1')!='1': raise PermissionError('Registration is closed')
             if len(password)<12 or name=='admin': raise ValueError('Use a non-reserved username and a password of at least 12 characters')
+            capital=round(number(data.get('capital',100000),1,100000000),2)
             c.execute('INSERT INTO accounts(name,password) VALUES(?,?)',(name,s.password_hash(password)))
+            s.put(c,name,'portfolios',{'name':'Main portfolio','capital':capital,'created':s.now()},'default')
         row=c.execute('SELECT * FROM accounts WHERE name=?',(name,)).fetchone()
         ok=s.verify(row['password'] if row else s.DUMMY,password)
         if not row or not ok or row['disabled'] or (row['admin'] and not s.verify(row['second'],second)): raise PermissionError('Invalid credentials or disabled account')
         if token: c.execute('DELETE FROM sessions WHERE token=?',(s.token_digest(token),))
-        new,_=s.make_session(c,name); return {'name':name,'demo':False,'admin':bool(row['admin'])},new
+        new=s.make_session(c,name); return self.session_info((name,bool(row['admin']))),new
 
-    def api(self,c,owner,demo,admin,path,d,post):
+    def api(self,c,owner,admin,path,d,post):
         route=path.removeprefix('/api/')
+        portfolio=active_portfolio(c,owner,d.get('portfolio'))['id'] if route in ('dashboard','trades','option','experiments','review','portfolio','export','size','trade','close','experiment','lifecycle') else 'default'
         if not post:
-            if route=='dashboard': return dashboard(c,owner,demo)
+            if route=='dashboard': return dashboard(c,owner,portfolio)
+            if route=='portfolios': return portfolios(c,owner)
+            if route in ('trades','experiments','option'): return s.ledger(c,owner,route,portfolio)
             if route=='strategies': return versions(c,owner)
-            if route in ('trades','signals','experiments','option','watchlist','scan_runs'): return s.records(c,owner,route)
+            if route in ('signals','watchlist','scan_runs'): return s.records(c,owner,route)
             if route=='history':
-                sym=symbol(d.get('symbol')); bars,source=history(c,owner,demo,sym); return dict(symbol=sym,bars=bars,source=source)
+                sym=symbol(d.get('symbol')); bars,source=history(c,owner,sym); return dict(symbol=sym,bars=bars,source=source)
             if route=='chain':
                 sym=symbol(d.get('symbol')); expiry=text(d.get('expiry'),10).replace('-','')
                 if expiry and not re.fullmatch(r'\d{8}',expiry): raise ValueError('Invalid expiration')
-                return demo_chain(sym,expiry) if demo else BROKER.chain(sym,expiry)
+                return BROKER.chain(sym,expiry)
             if route=='review':
                 follow=integer(d.get('follow',5),1,45); out=[]
-                for t in s.records(c,owner,'trades'):
+                for t in s.ledger(c,owner,'trades',portfolio):
                     if t['status']=='Closed':
-                        bars,source=history(c,owner,demo,t['symbol']); out.append({**t,'metrics':r.excursions(bars,t['entry'],side(t['side']),t['date'],t['exit_date'],follow,exit_price=t['exit']),'history_source':source})
+                        bars,source=history(c,owner,t['symbol']); out.append({**t,'metrics':r.excursions(bars,t['entry'],side(t['side']),t['date'],t['exit_date'],follow,exit_price=t['exit']),'history_source':source})
                 missed=[]
                 for t in s.records(c,owner,'signals'):
                     if t['status']=='Missed':
-                        bars,source=history(c,owner,demo,t['symbol']); m=r.excursions(bars,t['price'],side(t['side']),t['date'],t['date'],follow); last=m['follow'][-1]['close'] if m['follow'] else None
+                        bars,source=history(c,owner,t['symbol']); m=r.excursions(bars,t['price'],side(t['side']),t['date'],t['date'],follow); last=m['follow'][-1]['close'] if m['follow'] else None
                         missed.append({**t,'metrics':m,'return':round(side(t['side'])*(last/t['price']-1)*100,2) if last else None,'history_source':source})
                 return dict(closed=out,missed=missed,follow=follow)
             if route=='portfolio':
-                positions=[t for t in s.records(c,owner,'trades') if t['status']=='Open']; sectors=defaultdict(float); series={}
+                positions=[t for t in s.ledger(c,owner,'trades',portfolio) if t['status']=='Open']; sectors=defaultdict(float); series={}
                 for t in positions:
-                    sectors[t['sector']]+=t['entry']*t['qty']; sym=t['symbol']; bars,_=history(c,owner,demo,sym); series[sym]={b['date']:b['close']/a['close']-1 for a,b in zip(bars[-61:],bars[-60:])} if len(bars)>=61 else {b['date']:b['close']/a['close']-1 for a,b in zip(bars,bars[1:])}
+                    sectors[t['sector']]+=t['entry']*t['qty']; sym=t['symbol']; bars,_=history(c,owner,sym); series[sym]={b['date']:b['close']/a['close']-1 for a,b in zip(bars[-61:],bars[-60:])} if len(bars)>=61 else {b['date']:b['close']/a['close']-1 for a,b in zip(bars,bars[1:])}
                 return dict(positions=positions,sectors=sectors,correlation=r.portfolio_correlations(series))
             if route=='health':
                 histories=s.records(c,owner,'history')
-                return dict(broker=BROKER.status,connected=BROKER.connected,mode='Synthetic demo' if demo else 'Account',histories=[{**{k:v for k,v in h.items() if k!='bars'},'count':len(h['bars']),'last':h['bars'][-1]['date'],'weekday_gaps':sum((date.fromisoformat(b['date'])-date.fromisoformat(a['date'])).days>3 for a,b in zip(h['bars'],h['bars'][1:]))} for h in histories])
+                return dict(broker=BROKER.status,connected=BROKER.connected,mode='Private workspace',histories=[{**{k:v for k,v in h.items() if k!='bars'},'count':len(h['bars']),'last':h['bars'][-1]['date'],'weekday_gaps':sum((date.fromisoformat(b['date'])-date.fromisoformat(a['date'])).days>3 for a,b in zip(h['bars'],h['bars'][1:]))} for h in histories])
             if route=='admin':
                 if not admin: raise PermissionError('Administrator only')
                 row=c.execute("SELECT value FROM settings WHERE key='signup_closed'").fetchone()
@@ -273,7 +273,7 @@ class Web(BaseHTTPRequestHandler):
             if route=='export':
                 kind=d.get('kind','trades');
                 if kind not in ('trades','signals','experiments','option','watchlist','scan_runs'): raise ValueError('Unsupported export')
-                rows=s.records(c,owner,kind); fields=sorted({k for row in rows for k in row}) or ['id']; stream=io.StringIO(); writer=csv.DictWriter(stream,fieldnames=fields); writer.writeheader()
+                rows=s.ledger(c,owner,kind,portfolio) if kind in ('trades','experiments','option') else s.records(c,owner,kind); fields=sorted({k for row in rows for k in row}) or ['id']; stream=io.StringIO(); writer=csv.DictWriter(stream,fieldnames=fields); writer.writeheader()
                 def safe(v):
                     if isinstance(v,(list,dict)): return json.dumps(v,ensure_ascii=False)
                     if isinstance(v,str) and v.lstrip().startswith(('=','+','-','@')): return "'"+v
@@ -281,6 +281,19 @@ class Web(BaseHTTPRequestHandler):
                 writer.writerows({k:safe(v) for k,v in row.items()} for row in rows)
                 return stream.getvalue().encode('utf-8-sig'),'text/csv; charset=utf-8',None,kind+'.csv'
             raise LookupError('Page not found')
+        if route=='github-sync':
+            if not admin or not self.local_setup(): raise PermissionError('Use the local administrator session to sync.')
+            return gh.sync(c)
+        if route=='portfolio':
+            c.execute('BEGIN IMMEDIATE'); name=text(d.get('name'),60)
+            if not name: raise ValueError('Enter a portfolio name')
+            action=d.get('action','create')
+            if action=='rename':
+                row=active_portfolio(c,owner,portfolio)
+                return s.put(c,owner,'portfolios',{**row,'name':name},portfolio)
+            if action!='create': raise ValueError('Unknown portfolio action')
+            capital=round(number(d.get('capital'),1,100000000),2)
+            return s.put(c,owner,'portfolios',dict(name=name,capital=capital,created=s.now()))
         if route=='import':
             sym=symbol(d.get('symbol')); reader=csv.DictReader(io.StringIO(str(d.get('csv','')).lstrip('\ufeff'))); reader.fieldnames=[f.strip().lower() for f in (reader.fieldnames or [])]
             if not {'date','open','high','low','close','volume'}.issubset(reader.fieldnames): raise ValueError('CSV needs date, open, high, low, close and volume columns')
@@ -290,9 +303,9 @@ class Web(BaseHTTPRequestHandler):
         if route=='scan':
             keys=list(dict.fromkeys(symbol(x) for x in str(d.get('symbols','')).split() if x));
             if not 1<=len(keys)<=100: raise ValueError('Enter 1–100 tickers separated by spaces')
-            rule=text(d.get('strategy'),50); asof=iso(d.get('date') or s.day()); missing=[]; found=[]; spy,_=history(c,owner,demo,'SPY'); market=r.regime([b for b in spy if b['date']<=asof]); hist={key:history(c,owner,demo,key) for key in keys}
+            rule=text(d.get('strategy'),50); asof=iso(d.get('date') or s.day()); missing=[]; found=[]; spy,_=history(c,owner,'SPY'); market=r.regime([b for b in spy if b['date']<=asof]); hist={key:history(c,owner,key) for key in keys}
             if asof>s.day(): raise ValueError('Scan dates cannot be in the future')
-            if d.get('fetch') and not demo and BROKER.connected:
+            if d.get('fetch') and BROKER.connected:
                 pending=[key for key,(bars,source) in hist.items() if not bars or (source=='IBKR daily history' and (date.fromisoformat(asof)-date.fromisoformat(bars[-1]['date'])).days>=1)]
                 if len(pending)>16: raise ValueError('Fetch up to 16 tickers from IBKR per scan, or import CSV first')
                 jobs={key:POOL.submit(BROKER.history,key) for key in pending}
@@ -311,16 +324,16 @@ class Web(BaseHTTPRequestHandler):
         if route=='manual_signal':
             sym=symbol(d.get('symbol')); key=text(d.get('strategy'),50); direction=d.get('side'); side(direction); when=iso(d.get('date') or s.day()); price=number(d.get('price'),.000001); note=text(d.get('note'))
             if key not in CAT or when>s.day() or not note: raise ValueError('Select a strategy, historical date and verification notes')
-            benchmark,_=history(c,owner,demo,'SPY'); c.execute('BEGIN IMMEDIATE')
+            benchmark,_=history(c,owner,'SPY'); c.execute('BEGIN IMMEDIATE')
             return make_signal(c,owner,sym,key,direction,when,price,note,'Manual candidate',r.regime([b for b in benchmark if b['date']<=when]))
         if route=='signal':
             c.execute('BEGIN IMMEDIATE'); row=s.get(c,owner,'signals',text(d.get('id'),100)); status=d.get('status'); note=text(d.get('note'))
             if not row: raise LookupError('Signal not found')
             if status not in ('Review','Verified','Missed','Rejected') or (status in ('Missed','Rejected') and not note): raise ValueError('Choose a review status; missed or rejected signals need a reason')
             return s.put(c,owner,'signals',{**row,'status':status,'note':note,'reviewed':s.now()},row['id'])
-        if route=='size': return prepare(c,owner,demo,d)
+        if route=='size': return prepare(c,owner,portfolio,d)
         if route=='trade':
-            c.execute('BEGIN IMMEDIATE'); fill=prepare(c,owner,demo,d)
+            c.execute('BEGIN IMMEDIATE'); fill=prepare(c,owner,portfolio,d)
             if not fill['qty']: raise ValueError('No fill: risk budget, buying power or displayed liquidity is zero')
             if fill['requested']>fill['recommended']: raise ValueError('Requested size exceeds the selected risk or buying-power cap')
             if d.get('signal'):
@@ -330,7 +343,7 @@ class Web(BaseHTTPRequestHandler):
             return s.put(c,owner,'trades',fill)
         if route=='close':
             c.execute('BEGIN IMMEDIATE'); t=s.get(c,owner,'trades',text(d.get('id'),40))
-            if not t or t['status']!='Open': raise LookupError('Open trade not found')
+            if not t or t.get('portfolio','default')!=portfolio or t['status']!='Open': raise LookupError('Open trade not found')
             price=number(d.get('price'),.000001); fee=number(d.get('fees') or 0,0,100000); close_day=s.day()
             return s.put(c,owner,'trades',{**t,'exit':price,'exit_date':close_day,'exit_fees':fee,'pnl':round(side(t['side'])*(price-t['entry'])*t['qty']-t['fees']-fee,2),'status':'Closed'},t['id'])
         if route=='strategy':
@@ -339,7 +352,7 @@ class Web(BaseHTTPRequestHandler):
             c.execute('BEGIN IMMEDIATE'); id=f'{key}:{name}'
             if name=='1.0' or s.get(c,owner,'versions',id): raise ValueError('This version is immutable; use another label')
             return s.put(c,owner,'versions',{**CAT[key],'version':name,'rule':rule,'screen':False,'parent':'1.0','created':s.now()},id)
-        if route=='experiment': return optimize(c,owner,demo,d)
+        if route=='experiment': return optimize(c,owner,portfolio,d)
         if route=='watchlist':
             sym=symbol(d.get('symbol'))
             if d.get('remove'): c.execute('DELETE FROM records WHERE owner=? AND kind=? AND id=?',(owner,'watchlist',sym)); return {'removed':True}
@@ -353,10 +366,10 @@ class Web(BaseHTTPRequestHandler):
                 if expiry<s.day() or right not in ('C','P') or not quantity: raise ValueError('Each leg needs a current expiration, right, and nonzero signed contracts')
                 result.append(dict(index=i,expiry=expiry,right=right,qty=quantity,strike=number(l.get('strike'),.01),premium=number(l.get('premium'),0),multiplier=100,status='Open',quote_quality=text(l.get('quote_quality'),32) or 'Manual',quote_at=number(l['quote_at'],0,1e11) if l.get('quote_at') else None))
             cash=round(-sum(l['qty']*l['premium']*100 for l in result),2)
-            return s.put(c,owner,'option',dict(symbol=sym,legs=result,opening_cash=cash,created=s.now(),note=text(d.get('note')),events=[],status='Open'))
+            return s.put(c,owner,'option',dict(symbol=sym,portfolio=portfolio,legs=result,opening_cash=cash,created=s.now(),note=text(d.get('note')),events=[],status='Open'))
         if route=='lifecycle':
             c.execute('BEGIN IMMEDIATE'); book=s.get(c,owner,'option',text(d.get('id'),40)); event=d.get('event'); prices=0; shares=0; spot=None; replacement=None
-            if not book: raise LookupError('Position not found')
+            if not book or book.get('portfolio','default')!=portfolio: raise LookupError('Position not found in this portfolio')
             leg=book['legs'][integer(d.get('leg'),0,len(book['legs'])-1)]
             if leg['status']!='Open': raise ValueError('Leg is no longer open')
             if event in ('Expire','Assign','Exercise'):
@@ -392,7 +405,8 @@ class Web(BaseHTTPRequestHandler):
                 if action=='correct':
                     before=s.get(c,target,'trades',text(d.get('id'),40))
                     if not before: raise LookupError('Trade not found in this workspace')
-                fill=prepare(c,target,False,{**(before or {}),**d},True)
+                target_portfolio=active_portfolio(c,target,(before or {}).get('portfolio') if before else d.get('target_portfolio'))['id']
+                fill=prepare(c,target,target_portfolio,{**(before or {}),**d},True)
                 if not fill['qty']: raise ValueError('Enter a fill quantity')
                 exit_value=d.get('exit') or (before or {}).get('exit')
                 if exit_value:
@@ -404,8 +418,14 @@ class Web(BaseHTTPRequestHandler):
             return s.put(c,'admin','audit',dict(action=action,owner=target,reason=note,actor=owner,date=s.now(),before=before,after=after))
         raise LookupError('Endpoint not found')
 
-if __name__=='__main__':
+def serve(on_start=None):
     s.init()
     host=os.getenv('TRADER_HOST','127.0.0.1'); port=int(os.getenv('PORT','8000'))
-    print(f'TraderLab running on http://{host}:{port}',flush=True)
-    ThreadingHTTPServer((host,port),Web).serve_forever()
+    with ThreadingHTTPServer((host,port),Web) as server:
+        url=f'http://{host}:{server.server_port}'
+        print(f'TraderLab running on {url}',flush=True)
+        if on_start: on_start(url)
+        server.serve_forever()
+
+
+if __name__=='__main__': serve()

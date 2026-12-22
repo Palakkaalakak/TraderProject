@@ -1,10 +1,8 @@
 """Candidate filters and reproducible OHLC-based paper research. No broker order code."""
 import math
-import random
-from datetime import date, timedelta
 from statistics import mean, pstdev, correlation
 
-SYMBOLS = {'NVDA':(142.80,'Technology'),'AAPL':(243.35,'Technology'),'TSLA':(397.15,'Consumer'),'AMD':(124.60,'Technology'),'META':(612.55,'Communication'),'SPY':(603.40,'Index'),'JPM':(228.40,'Financials'),'XOM':(108.12,'Energy'),'MSFT':(449.18,'Technology')}
+SECTORS = {'NVDA':'Technology','AAPL':'Technology','TSLA':'Consumer','AMD':'Technology','META':'Communication','SPY':'Index','JPM':'Financials','XOM':'Energy','MSFT':'Technology'}
 # Labels and references describe candidate screens, never substitute for discretionary course rules.
 CATALOG = [
  ('trend','Trend Retracement','Stock Trading · Part III','Moving-average retracement; confirm horizontal confluence and execution candle.'),
@@ -36,24 +34,6 @@ CATALOG = [
  ('calendar','Calendar / Synthetic Positions','Options · Part XII','Manual: review time value and synthetic exposure.'),
  ('earnings','Bull Bang / Earnings Probability Spread','Options · Part XIII','Manual: event-specific risk and term structure review.'),
 ]
-
-def sample(symbol, count=400):
-    rng = random.Random(f'candles:{symbol}')
-    base = SYMBOLS.get(symbol, (100,''))[0]
-    days, current = [], date(2026,12,18)
-    while len(days)<count:
-        if current.weekday()<5: days.append(current.isoformat())
-        current -= timedelta(days=1)
-    p, result = base*.68, []
-    for i, day in enumerate(reversed(days)):
-        o = p*(1+rng.uniform(-.009,.009)); p = max(1,o*(1+.0012+.009*math.sin(i/12)+rng.uniform(-.024,.024)))
-        result.append(dict(date=day,open=round(o,2),high=round(max(p,o)*(1+rng.uniform(.002,.014)),2),low=round(min(p,o)*(1-rng.uniform(.002,.014)),2),close=round(p,2),volume=rng.randrange(200000,3200000)))
-    return result
-
-def equity_demo():
-    anchors = [100000,100500,100190,101450,101320,102850,102320,103740,103120,105900,104900,106500,108050,107520,109100,108570,110200,109710,111780,111020,112840]
-    rng=random.Random(24)
-    return [round(a+(b-a)*j/4+(0 if j==0 else rng.uniform(-330,330)),2) for a,b in zip(anchors,anchors[1:]) for j in range(4)]+[112840]
 
 def ema(values,n):
     result=[values[0]]
