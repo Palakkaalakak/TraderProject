@@ -361,7 +361,7 @@ class Web(BaseHTTPRequestHandler):
             keys=list(dict.fromkeys(symbol(x) for x in re.split(r'[\s,]+',str(d.get('symbols','')).strip()) if x)) if universe=='custom' else []
             if universe=='custom' and not 1<=len(keys)<=100: raise ValueError('Enter 1–100 tickers for the custom universe')
             request=dict(strategy=strategy,date=asof,universe=universe,symbols=keys,fetch=d.get('fetch') is True)
-            return scanning.start(owner,lambda id,progress: scanning.run(owner,request,id,progress,BROKER,candles,make_signal))
+            return scanning.start(owner,lambda id,progress,deadline: scanning.run(owner,request,id,progress,BROKER,candles,make_signal,deadline))
         if route=='manual_signal':
             sym=symbol(d.get('symbol')); key=text(d.get('strategy'),50); direction=d.get('side'); side(direction); when=iso(d.get('date') or s.day()); price=number(d.get('price'),.000001); note=text(d.get('note'))
             if key not in CAT or when>s.day() or not note: raise ValueError('Select a strategy, historical date and verification notes')

@@ -137,14 +137,17 @@ class MarketGateway:
         self.streams.move_to_end(key)
         return self.streams[key]
 
-    def history(self,symbol):
+    def history(self,symbol,*,duration='2 Y',timeout=9):
         if not self.connected: raise ValueError('Connect to IBKR or import OHLCV data first')
         async def run():
-            stock=await self._stock(symbol)
-            bars=await self.ib.reqHistoricalDataAsync(stock,endDateTime='',durationStr='2 Y',barSizeSetting='1 day',whatToShow='TRADES',useRTH=True,timeout=16)
+            from ib_async import Stock
+            # SMART USD stock descriptors are accepted directly for history. Avoid a second
+            # round trip per ticker; use the qualified contract when one is already cached.
+            stock=self.contracts.get(symbol) or Stock(symbol.replace('.',' '),'SMART','USD')
+            bars=await self.ib.reqHistoricalDataAsync(stock,endDateTime='',durationStr=duration,barSizeSetting='1 day',whatToShow='TRADES',useRTH=True,timeout=max(.1,timeout-.5))
             return [dict(date=str(b.date)[:10],open=b.open,high=b.high,low=b.low,close=b.close,volume=float(b.volume)) for b in bars]
         future=asyncio.run_coroutine_threadsafe(run(),self.loop)
-        try: return future.result(20)
+        try: return future.result(timeout)
         except Exception as e:
             future.cancel(); raise ValueError('IBKR history unavailable for '+symbol) from e
 

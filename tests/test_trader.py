@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import app
 import broker
+import scanning
 import github_workspace as gh
 import universes
 import research as r
@@ -234,6 +235,60 @@ class ApiTests(unittest.TestCase):
             self.assertEqual([x.args[0] for x in source.call_args_list],['sp500','us'])
         for strategy in self.call(c,'strategies'):
             self.assertGreaterEqual(len(self.call(c,'strategy_guide?key='+strategy['key'])['sections']),3)
+
+    def run_direct_scan(self,owner,client,keys,budget=3):
+        updates={}
+        scanning.run(owner,dict(universe='custom',strategy='fs',date='2026-03-31',symbols=keys,fetch=True),
+                     owner+'-run',updates.update,client,app.candles,app.make_signal,time.monotonic()+budget)
+        return updates['report']
+
+    def test_parallel_history_and_incremental_cache(self):
+        start=date(2026,1,1)
+        bars=[dict(date=(start+timedelta(days=i)).isoformat(),open=100,high=105,low=95,close=101,volume=250000) for i in range(89)]
+        lock=threading.Lock()
+        class History:
+            connected=True
+            calls=[]
+            active=0
+            peak=0
+            def history(self,key,*,duration,timeout):
+                with lock:
+                    self.calls.append((key,duration)); self.active+=1; self.peak=max(self.peak,self.active)
+                try:
+                    time.sleep(.03)
+                    return [dict(bars[-1],date='2026-03-31')] if duration!='2 Y' else [*bars,dict(bars[-1],date='2026-03-31')]
+                finally:
+                    with lock: self.active-=1
+        history=History()
+        with s.db() as c: s.put(c,'speed','history',dict(bars=bars,source='IBKR daily history'),'AAA')
+        with patch.multiple(scanning,SAVE_RESERVE=.1,REQUESTS_PER_SECOND=1000,NEXT_REQUEST=0):
+            first=self.run_direct_scan('speed',history,['AAA','BBB','CCC'])
+            self.assertEqual(first['fetched'],3)
+            self.assertEqual(first['incremental'],1)
+            self.assertGreater(history.peak,1)
+            self.assertEqual(dict(history.calls),{'AAA':'5 D','BBB':'2 Y','CCC':'2 Y'})
+            second=self.run_direct_scan('speed',history,['AAA','BBB','CCC'])
+            self.assertEqual(second['cached'],3)
+            self.assertEqual(len(history.calls),3)
+        with s.db() as c: self.assertEqual(len(s.get(c,'speed','history','AAA')['bars']),90)
+
+    def test_scan_deadline_saves_completed_tickers(self):
+        bars=[dict(date=(date(2026,1,1)+timedelta(days=i)).isoformat(),open=100,high=105,low=95,close=101,volume=250000) for i in range(90)]
+        class SlowHistory:
+            connected=True
+            def history(self,key,*,duration,timeout):
+                if key=='SLOW': time.sleep(.6)
+                return bars
+        start=time.monotonic()
+        with patch.multiple(scanning,SAVE_RESERVE=.05,REQUESTS_PER_SECOND=1000,NEXT_REQUEST=0):
+            report=self.run_direct_scan('deadline',SlowHistory(),['FAST','SLOW'],budget=.25)
+        self.assertLess(time.monotonic()-start,.5)
+        self.assertTrue(report['time_limit'])
+        self.assertEqual(report['unfinished'],['SLOW'])
+        self.assertEqual(report['checked'],1)
+        with s.db() as c:
+            self.assertIsNotNone(s.get(c,'deadline','history','FAST'))
+            self.assertIsNotNone(s.get(c,'deadline','scan_runs',report['id']))
 
     def test_encrypted_github_setup_sync_and_restore(self):
         class FakeGitHub:

@@ -1,5 +1,6 @@
 """Candidate filters and reproducible OHLC-based paper research. No broker order code."""
 import math
+from functools import lru_cache
 from statistics import mean, pstdev, correlation
 
 SECTORS = {'NVDA':'Technology','AAPL':'Technology','TSLA':'Consumer','AMD':'Technology','META':'Communication','SPY':'Index','JPM':'Financials','XOM':'Energy','MSFT':'Technology'}
@@ -52,9 +53,11 @@ def regime(bars):
 def scans(bars):
     if len(bars)<50: return []
     c,h,l,o,v=([b[k] for b in bars] for k in ('close','high','low','open','volume'))
-    p=c[-1]; a=lambda n:mean(c[-n:]); e=lambda n:ema(c,n); n=len(c)
+    p=c[-1]; a=lru_cache(None)(lambda n:mean(c[-n:])); e=lru_cache(None)(lambda n:ema(c,n)); n=len(c)
     e20,e40=e(20),e(40); tr=[max(hi-lo,abs(hi-prev),abs(lo-prev)) for hi,lo,prev in zip(h[1:],l[1:],c)]
-    atr=ema(tr,20)[-1]; width=h[-1]-l[-1]; location=(p-l[-1])/width if width>0 else .5
+    atr_values=ema(tr,20); atr=atr_values[-1]; width=h[-1]-l[-1]; location=(p-l[-1])/width if width>0 else .5
+    st=[100*(c[i]-min(l[i-4:i+1]))/(max(h[i-4:i+1])-min(l[i-4:i+1])) if max(h[i-4:i+1])>min(l[i-4:i+1]) else 50 for i in range(4,n)]
+    k=ema(st,3); slow=ema(k,3)
     found=[]
     def add(key,d,rule): found.append((key,d,rule))
     for d in (1,-1):
@@ -64,8 +67,6 @@ def scans(bars):
                 avgs=[mean(c[n-i-m:n-i]) for i in range(4)]
                 if any(d*(c[-1-i]-avg)>0 for i,avg in enumerate(avgs)) and any(d*(extremes[-1-i]-avg)<0 for i,avg in enumerate(avgs)):
                     add('trend',direction,f'{m} SMA retracement'); break
-        st=[100*(c[i]-min(l[i-4:i+1]))/(max(h[i-4:i+1])-min(l[i-4:i+1])) if max(h[i-4:i+1])>min(l[i-4:i+1]) else 50 for i in range(4,n)]
-        k=ema(st,3); slow=ema(k,3)
         if p>25 and n>=60 and mean(v[-60:])>150000 and d*(k[-1]-slow[-1])>0 and any(d*(x-(20 if long else 80))<0 for x in k[-3:]+slow[-3:]) and any(d*(extremes[-1-i]-e20[-1-i])<=-2*pstdev(c[n-i-20:n-i]) for i in range(3)):
             add('smr',direction,'Band touch + stochastic turn')
         good_close=width>0 and (location>=2/3 if long else location<=1/3)
@@ -88,7 +89,7 @@ def scans(bars):
             old_width=h[-2]-l[-2]
             if n>=53 and old_width>0 and d*((c[-2]-l[-2])/old_width-.5)>=1/6 and h[-2]>h[-1] and l[-2]<l[-1] and sum(d*(o[-2]-o[-j])>0 for j in (3,4,5))>=2 and all(d*(x-mean(c[n-i-50:n-i]))>0 for i in range(4) for x in (o[-1-i],c[-1-i])):
                 add('ibb',direction,'Directional mother bar + inside bar')
-            if n>=55 and good_close and d*(a(20)-a(50))>0 and d*(opposite[-1]-a(50))>-.1*atr and min(abs(opposite[-1]-a(m)) for m in (20,50))<atr and any(l[-1-i]-.1*ema(tr,20)[-1-i]<mean(c[n-i-m:n-i])<h[-1-i]+.1*ema(tr,20)[-1-i] for i in range(6) for m in (20,50)):
+            if n>=55 and good_close and d*(a(20)-a(50))>0 and d*(opposite[-1]-a(50))>-.1*atr and min(abs(opposite[-1]-a(m)) for m in (20,50))<atr and any(l[-1-i]-.1*atr_values[-1-i]<mean(c[n-i-m:n-i])<h[-1-i]+.1*atr_values[-1-i] for i in range(6) for m in (20,50)):
                 add('ucdc',direction,'20/50 SMA interaction + execution close')
     if n>=261:
         def wr(length,i):
