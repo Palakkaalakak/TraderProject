@@ -5,6 +5,7 @@ from http.cookiejar import CookieJar
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
 from urllib.error import HTTPError
 from urllib.request import HTTPCookieProcessor, Request, build_opener
@@ -12,6 +13,7 @@ from unittest.mock import patch
 
 import app
 import github_workspace as gh
+import universes
 import research as r
 import storage as s
 
@@ -79,16 +81,24 @@ class ApiTests(unittest.TestCase):
             raw=response.read()
             return json.loads(raw) if response.headers.get_content_type()=='application/json' else raw.decode('utf-8-sig')
 
+    def wait_scan(self,client,job):
+        for _ in range(100):
+            result=self.call(client,'scan_job?id='+job['id'])
+            if result['state']=='done': return result['report']
+            self.assertNotEqual(result['state'],'error',result.get('message'))
+            time.sleep(.02)
+        self.fail('Scan did not complete')
+
     def test_auth_first_and_scanner_uses_only_imported_data(self):
         c=self.client(); self.assertIsNone(self.call(c,'session')['name'])
         self.call(c,'dashboard',code=401)
         self.call(c,'signup',{'name':'scanner','password':'scanner-test-password','capital':25000})
-        dash=self.call(c,'dashboard'); self.assertEqual((dash['pnl'],dash['closed'],dash['equity']),(0,0,25000)); self.assertEqual(dash['signals'],[])
+        dash=self.call(c,'dashboard'); self.assertEqual((dash['pnl'],dash['closed'],dash['equity']),(0,0,0)); self.assertEqual(dash['signals'],[]); self.assertIsNone(dash['portfolio']); self.assertEqual(self.call(c,'portfolios'),[])
         self.assertEqual(self.call(c,'history?symbol=SPY')['bars'],[])
         self.assertEqual(self.call(c,'chain?symbol=SPY').get('rows',[]),[])
         candles='date,open,high,low,close,volume\n'+'\n'.join(f'{date(2026,1,1)+timedelta(days=i)},100,105,95,101,250000' for i in range(90))
         self.call(c,'import',{'symbol':'SPY','csv':candles})
-        out=self.call(c,'scan',{'symbols':'SPY AAPL NVDA','date':'2026-03-31'}); self.assertEqual(out['checked'],1)
+        out=self.wait_scan(c,self.call(c,'scan',{'universe':'imported','strategy':'smr','date':'2026-03-31'})); self.assertEqual(out['checked'],1); self.assertEqual(out['eligible']['smr'][0]['symbol'],'SPY')
         self.assertEqual(self.call(c,'scan_runs')[0]['id'],out['id'])
         m=self.call(c,'manual_signal',{'strategy':'trend','symbol':'SPY','side':'Long','date':'2026-02-03','price':100,'note':'Paper observation'})
         self.call(c,'signal',{'id':m['id'],'status':'Missed','note':''},400)
@@ -98,17 +108,25 @@ class ApiTests(unittest.TestCase):
 
     def test_portfolio_isolation_and_rename(self):
         c=self.client(); self.call(c,'signup',{'name':'portfolio','password':'portfolio-test-pass'})
+        main=self.call(c,'portfolio',{'name':'Main','capital':100000})['id']
         p=self.call(c,'portfolio',{'name':'Options research','capital':25000}); pid=p['id']
         self.assertEqual(self.call(c,'dashboard?portfolio='+pid)['equity'],25000)
         self.call(c,'portfolio',{'portfolio':pid,'action':'rename','name':'Options and stocks'})
-        self.assertEqual(self.call(c,'portfolios')[1]['name'],'Options and stocks')
+        self.assertEqual(next(x for x in self.call(c,'portfolios') if x['id']==pid)['name'],'Options and stocks')
         t=self.call(c,'trade',{'portfolio':pid,'symbol':'AAPL','side':'Long','entry':100,'stop':95,'target':110,'qty':5})
-        self.assertEqual(self.call(c,'trades'),[])
+        self.assertEqual(self.call(c,'trades?portfolio='+main),[])
         self.assertEqual(self.call(c,'trades?portfolio='+pid)[0]['id'],t['id'])
-        self.call(c,'close',{'id':t['id'],'price':105},404)
+        self.call(c,'close',{'id':t['id'],'portfolio':main,'price':105},404)
         self.call(c,'close',{'id':t['id'],'portfolio':pid,'price':105})
-        self.assertEqual(self.call(c,'dashboard')['pnl'],0)
+        self.assertEqual(self.call(c,'dashboard?portfolio='+main)['pnl'],0)
         self.assertGreater(self.call(c,'dashboard?portfolio='+pid)['pnl'],0)
+
+        self.call(c,'portfolio',{'portfolio':pid,'action':'delete','confirm':'Wrong'},400)
+        self.call(c,'portfolio',{'portfolio':pid,'action':'delete','confirm':'Options and stocks'})
+        self.call(c,'trades?portfolio='+pid,code=404)
+        self.assertEqual([x['id'] for x in self.call(c,'portfolios')],[main])
+        self.call(c,'portfolio',{'portfolio':main,'action':'delete','confirm':'Main'})
+        self.assertIsNone(self.call(c,'dashboard')['portfolio'])
 
     def test_isolation_paper_fills_and_account_errors(self):
         a,b=self.client(),self.client()
@@ -116,6 +134,8 @@ class ApiTests(unittest.TestCase):
         self.call(a,'signup',{'name':'paper1','password':'a-strong-test-password'})
         self.call(b,'signup',{'name':'paper2','password':'another-test-password'})
         self.assertEqual(self.call(a,'chain?symbol=SPY')['source'],'IBKR')
+        self.call(a,'portfolio',{'name':'Paper','capital':100000})
+        self.call(b,'portfolio',{'name':'Independent','capital':100000})
         d={'symbol':'AAPL','side':'Long','entry':100,'stop':95,'target':110,'bid':99.95,'ask':100.05,'liquidity':20,'fees':2}
         t=self.call(a,'trade',d); self.assertEqual(t['qty'],20); self.assertGreater(t['entry'],100.05)
         self.assertEqual(self.call(b,'trades'),[])
@@ -127,18 +147,37 @@ class ApiTests(unittest.TestCase):
 
     def test_options_lifecycle_and_admin_backfill(self):
         c=self.client(); self.call(c,'signup',{'name':'options','password':'options-test-password'})
+        own=self.call(c,'portfolio',{'name':'Research','capital':100000})['id']
         expiry=(date.today()+timedelta(days=30)).isoformat(); book=self.call(c,'option',{'symbol':'SPY','legs':[{'qty':-1,'right':'P','expiry':expiry,'premium':2,'strike':100}]})
         self.assertEqual(book['opening_cash'],200)
         self.call(c,'lifecycle',{'id':book['id'],'leg':0,'event':'Expire','spot':98},400)
         event=self.call(c,'lifecycle',{'id':book['id'],'leg':0,'event':'Assign','spot':98})['events'][0]
         self.assertEqual((event['cash'],event['shares']),(-10000,100))
         admin=self.client(); self.call(admin,'login',{'name':'admin','password':'test-primary-secret'},403)
-        self.call(admin,'login',{'name':'admin','password':'test-primary-secret','second':'test-another-secret'})
+        self.call(admin,'login',{'name':'options','password':'test-primary-secret','second':'test-another-secret'},403)
+        nonce=self.call(admin,'admin-challenge',{'name':'options','password':'test-primary-secret'})['challenge']
+        self.call(admin,'admin-login',{'challenge':nonce,'password':'wrong'},403)
+        self.call(admin,'admin-login',{'challenge':nonce,'password':'test-another-secret'},403)
+        nonce=self.call(admin,'admin-challenge',{'name':'options','password':'test-primary-secret'})['challenge']
+        info=self.call(admin,'admin-login',{'challenge':nonce,'password':'test-another-secret','name':'admin'})
+        self.assertEqual((info['name'],info['admin']),('options',True))
+        self.assertEqual(self.call(admin,'portfolios')[0]['id'],own)
+        self.assertFalse(self.call(c,'session')['admin'])
         action=self.call(admin,'admin',{'action':'backfill','reason':'Missed entry while away','symbol':'SPY','side':'Long','date':'2026-01-02','exit_date':'2026-01-05','entry':100,'stop':95,'target':110,'qty':20,'exit':103})
         self.assertEqual(action['after']['pnl'],60)
         edit=self.call(admin,'admin',{'action':'correct','reason':'Correct exit','id':action['after']['id'],'exit':104})
         self.assertEqual(edit['before']['pnl'],60); self.assertEqual(edit['after']['pnl'],80)
 
+
+    def test_auto_universe_and_guides(self):
+        c=self.client(); self.call(c,'signup',{'name':'universes','password':'universe-test-pass'})
+        with patch.object(universes,'members',side_effect=lambda u:(['SPY'] if u=='sp500' else ['AMD','META'],u,False)) as source:
+            default=self.wait_scan(c,self.call(c,'scan',{'strategy':'base'}))
+            filtered=self.wait_scan(c,self.call(c,'scan',{'strategy':'smr'}))
+            self.assertEqual((default['requested'],filtered['requested']),(1,2))
+            self.assertEqual([x.args[0] for x in source.call_args_list],['sp500','us'])
+        for strategy in self.call(c,'strategies'):
+            self.assertGreaterEqual(len(self.call(c,'strategy_guide?key='+strategy['key'])['sections']),3)
 
     def test_encrypted_github_setup_sync_and_restore(self):
         class FakeGitHub:

@@ -1,6 +1,5 @@
 """TraderLab local web service. Run with Python 3.11+; IBKR integration is optional."""
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
 import csv
 from datetime import date
 from http.cookies import SimpleCookie
@@ -11,20 +10,22 @@ import math
 import os
 import re
 import sqlite3
+import secrets
 import threading
 import time
 from statistics import mean
 from urllib.parse import urlsplit, parse_qs
 
 import research as r
+import scanning
+import guides
 import storage as s
 from broker import MarketGateway
 import github_workspace as gh
 
 CAT={x[0]:{'key':x[0],'name':x[1],'source':x[2],'rule':x[3],'version':'1.0','screen':not x[3].startswith('Manual:')} for x in r.CATALOG}
 BROKER=MarketGateway()
-POOL=ThreadPoolExecutor(max_workers=4)
-ATTEMPTS={}; AUTH_LOCK=threading.Lock()
+ATTEMPTS={}; CHALLENGES={}; AUTH_LOCK=threading.Lock()
 
 
 def text(value,limit=500): return str(value or '').strip()[:limit]
@@ -69,18 +70,22 @@ def make_signal(c,owner,sym,key,direction,day,price,rule,source,regime):
     return s.get(c,owner,'signals',id) or s.put(c,owner,'signals',dict(symbol=sym,strategy=key,name=CAT[key]['name'],version='1.0',side=direction,date=day,price=price,rule=rule,source=source,regime=regime,status='Review',note=''),id)
 
 def portfolios(c,owner):
-    default=s.get(c,owner,'portfolios','default') or {'id':'default','name':'Main portfolio','capital':100000}
-    return [default]+[p for p in s.records(c,owner,'portfolios') if p['id']!='default']
+    rows=s.records(c,owner,'portfolios')
+    if not any(p['id']=='default' for p in rows) and c.execute("SELECT 1 FROM records WHERE owner=? AND kind IN ('trades','option','experiments') AND COALESCE(json_extract(body,'$.portfolio'),'default')='default' LIMIT 1",(owner,)).fetchone():
+        # Preserve older ledgers that predate configurable portfolios.
+        rows.append({'id':'default','name':'Main portfolio','capital':100000})
+    return rows
 
 
 def active_portfolio(c,owner,key):
-    row=next((p for p in portfolios(c,owner) if p['id']==(key or 'default')),None)
+    rows=portfolios(c,owner)
+    row=next((p for p in rows if p['id']==key),None) if key else (rows[0] if rows else None)
     if not row: raise LookupError('Portfolio not found in this workspace')
     return row
 
 
 def dashboard(c,owner,key):
-    portfolio=active_portfolio(c,owner,key); capital=portfolio['capital']
+    portfolio=active_portfolio(c,owner,key) if key else None; capital=portfolio['capital'] if portfolio else 0
     trades=s.ledger(c,owner,'trades',key); signals=s.records(c,owner,'signals'); out=[t for t in trades if t['status']=='Closed']; ordered=sorted(out,key=lambda t:t['exit_date']); eq=[capital]
     for t in ordered: eq.append(round(eq[-1]+t['pnl'],2))
     wins=sum(t['pnl']>0 for t in out)
@@ -182,7 +187,7 @@ class Web(BaseHTTPRequestHandler):
             token=self.cookie()
             with s.db() as c:
                 who=s.session(c,token)
-                if post and route in ('/api/login','/api/signup','/api/logout'):
+                if post and route in ('/api/login','/api/signup','/api/logout','/api/admin-challenge','/api/admin-login'):
                     user,new=self.auth(c,route,data,token); c.commit(); return self.reply(200,user,cookie=new)
                 if route=='/api/session' and not post:
                     return self.reply(200,self.session_info(who))
@@ -214,31 +219,71 @@ class Web(BaseHTTPRequestHandler):
             hits=ATTEMPTS[ip]=[t for t in ATTEMPTS.get(ip,[]) if now-t<60]
             if len(hits)>=20: raise PermissionError('Too many account attempts. Wait one minute.')
             hits.append(now)
-        name=text(data.get('name'),128).lower(); password=str(data.get('password','')); second=str(data.get('second',''))
-        if not s.NAME.fullmatch(name) or not 1<=len(password)<=128 or len(second)>128: raise ValueError('Enter a valid username and password')
+        name=text(data.get('name'),128).lower(); password=str(data.get('password',''))
+        if not 1<=len(password)<=128: raise ValueError('Enter a valid password')
         signup=route=='/api/signup'
         if os.getenv('TRADER_GITHUB_REQUIRED')=='1' and not gh.config_path().exists():
             raise PermissionError('Set up the GitHub workspace on localhost before signing in or registering.')
-        if signup:
-            closed=c.execute("SELECT value FROM settings WHERE key='signup_closed'").fetchone()
-            if (closed and closed[0]=='1') or os.getenv('TRADER_SIGNUP','1')!='1': raise PermissionError('Registration is closed')
-            if len(password)<12 or name=='admin': raise ValueError('Use a non-reserved username and a password of at least 12 characters')
-            capital=round(number(data.get('capital',100000),1,100000000),2)
-            c.execute('INSERT INTO accounts(name,password) VALUES(?,?)',(name,s.password_hash(password)))
-            s.put(c,name,'portfolios',{'name':'Main portfolio','capital':capital,'created':s.now()},'default')
-        row=c.execute('SELECT * FROM accounts WHERE name=?',(name,)).fetchone()
-        ok=s.verify(row['password'] if row else s.DUMMY,password)
-        if not row or not ok or row['disabled'] or (row['admin'] and not s.verify(row['second'],second)): raise PermissionError('Invalid credentials or disabled account')
+        elevated=False
+        if route in ('/api/admin-challenge','/api/admin-login'):
+            admin=c.execute("SELECT * FROM accounts WHERE name='admin' AND admin=1 AND disabled=0").fetchone()
+            if route=='/api/admin-challenge':
+                name=name or 'admin'
+                if not s.NAME.fullmatch(name): raise ValueError('Enter a valid username')
+                ok=s.verify(admin['password'] if admin else s.DUMMY,password)
+                if not admin or not ok: raise PermissionError('Invalid credentials or disabled account')
+                nonce=secrets.token_urlsafe(32)
+                with AUTH_LOCK:
+                    for k,(_,expiry,_) in list(CHALLENGES.items()):
+                        if expiry<=now: del CHALLENGES[k]
+                    if len(CHALLENGES)>=500: CHALLENGES.pop(next(iter(CHALLENGES)))
+                    CHALLENGES[s.token_digest(nonce)]=(name,now+120,ip)
+                return {'challenge':nonce,'name':name},None
+            with AUTH_LOCK:
+                challenge=CHALLENGES.pop(s.token_digest(text(data.get('challenge'),128)),None)
+            if not challenge or challenge[1]<=now or challenge[2]!=ip:
+                raise PermissionError('Incorrect second password or expired sign-in. Start again.')
+            name=challenge[0]
+            ok=s.verify(admin['second'] if admin else s.DUMMY,password)
+            if not admin or not ok: raise PermissionError('Incorrect second password or expired sign-in. Start again.')
+            target=c.execute('SELECT disabled FROM accounts WHERE name=?',(name,)).fetchone()
+            if not target or target['disabled']: raise PermissionError('Workspace not found or disabled')
+            elevated=True
+        else:
+            if not s.NAME.fullmatch(name): raise ValueError('Enter a valid username')
+            if signup:
+                closed=c.execute("SELECT value FROM settings WHERE key='signup_closed'").fetchone()
+                if (closed and closed[0]=='1') or os.getenv('TRADER_SIGNUP','1')!='1': raise PermissionError('Registration is closed')
+                if len(password)<12 or name=='admin': raise ValueError('Use a non-reserved username and a password of at least 12 characters')
+                c.execute('INSERT INTO accounts(name,password) VALUES(?,?)',(name,s.password_hash(password)))
+            row=c.execute('SELECT * FROM accounts WHERE name=?',(name,)).fetchone()
+            ok=s.verify(row['password'] if row and not row['admin'] else s.DUMMY,password)
+            if not row or not ok or row['admin'] or row['disabled']: raise PermissionError('Invalid credentials or disabled account')
         if token: c.execute('DELETE FROM sessions WHERE token=?',(s.token_digest(token),))
-        new=s.make_session(c,name); return self.session_info((name,bool(row['admin']))),new
+        new=s.make_session(c,name,elevated)
+        return self.session_info((name,elevated)),new
 
     def api(self,c,owner,admin,path,d,post):
         route=path.removeprefix('/api/')
-        portfolio=active_portfolio(c,owner,d.get('portfolio'))['id'] if route in ('dashboard','trades','option','experiments','review','portfolio','export','size','trade','close','experiment','lifecycle') else 'default'
+        portfolio=None
+        if route in ('dashboard','trades','option','experiments','review','portfolio','export','size','trade','close','experiment','lifecycle'):
+            shared_export=route=='export' and d.get('kind') in ('signals','watchlist','scan_runs')
+            if not shared_export and not (post and route=='portfolio' and d.get('action','create')=='create'):
+                if portfolios(c,owner) or d.get('portfolio'):
+                    portfolio=active_portfolio(c,owner,d.get('portfolio'))['id']
+                elif post:
+                    raise ValueError('Create a paper portfolio first')
         if not post:
             if route=='dashboard': return dashboard(c,owner,portfolio)
             if route=='portfolios': return portfolios(c,owner)
             if route in ('trades','experiments','option'): return s.ledger(c,owner,route,portfolio)
+            if route=='scanner_workspace':
+                report=c.execute("SELECT body FROM records WHERE owner=? AND kind='scan_runs' AND json_type(body,'$.eligible') IS NOT NULL ORDER BY rowid DESC LIMIT 1",(owner,)).fetchone()
+                return {'signals':s.records(c,owner,'signals'),'latest':json.loads(report[0]) if report else None}
+            if route=='scan_job': return scanning.status(owner,text(d.get('id'),64))
+            if route=='strategy_guide':
+                key=text(d.get('key'),50)
+                return {'sections':guides.guide(key),'strategy':CAT[key],'filters':r.SCREEN_FILTERS.get(key),'minimum_bars':r.MIN_BARS.get(key)}
             if route=='strategies': return versions(c,owner)
             if route in ('signals','watchlist','scan_runs'): return s.records(c,owner,route)
             if route=='history':
@@ -286,8 +331,14 @@ class Web(BaseHTTPRequestHandler):
             return gh.sync(c)
         if route=='portfolio':
             c.execute('BEGIN IMMEDIATE'); name=text(d.get('name'),60)
-            if not name: raise ValueError('Enter a portfolio name')
             action=d.get('action','create')
+            if action in ('delete','rename') and not portfolio: raise LookupError('Portfolio not found in this workspace')
+            if action=='delete':
+                row=active_portfolio(c,owner,portfolio)
+                if d.get('confirm')!=row['name']: raise ValueError('Type the exact portfolio name to confirm deletion')
+                c.execute("DELETE FROM records WHERE owner=? AND ((kind='portfolios' AND id=?) OR (kind IN ('trades','option','experiments') AND COALESCE(json_extract(body,'$.portfolio'),'default')=?))",(owner,portfolio,portfolio))
+                return {'deleted':portfolio}
+            if not name: raise ValueError('Enter a portfolio name')
             if action=='rename':
                 row=active_portfolio(c,owner,portfolio)
                 return s.put(c,owner,'portfolios',{**row,'name':name},portfolio)
@@ -301,26 +352,15 @@ class Web(BaseHTTPRequestHandler):
             if not 1<=len(bars)<=25000 or bars[-1]['date']>s.day(): raise ValueError('Import 1–25,000 historical daily candles, no future dates')
             return s.put(c,owner,'history',dict(bars=bars,source='Imported CSV',updated=s.now()),sym)
         if route=='scan':
-            keys=list(dict.fromkeys(symbol(x) for x in str(d.get('symbols','')).split() if x));
-            if not 1<=len(keys)<=100: raise ValueError('Enter 1–100 tickers separated by spaces')
-            rule=text(d.get('strategy'),50); asof=iso(d.get('date') or s.day()); missing=[]; found=[]; spy,_=history(c,owner,'SPY'); market=r.regime([b for b in spy if b['date']<=asof]); hist={key:history(c,owner,key) for key in keys}
+            strategy=text(d.get('strategy'),50); asof=iso(d.get('date') or s.day())
+            if strategy and strategy not in r.MIN_BARS: raise ValueError('Choose an automated candidate screen')
             if asof>s.day(): raise ValueError('Scan dates cannot be in the future')
-            if d.get('fetch') and BROKER.connected:
-                pending=[key for key,(bars,source) in hist.items() if not bars or (source=='IBKR daily history' and (date.fromisoformat(asof)-date.fromisoformat(bars[-1]['date'])).days>=1)]
-                if len(pending)>16: raise ValueError('Fetch up to 16 tickers from IBKR per scan, or import CSV first')
-                jobs={key:POOL.submit(BROKER.history,key) for key in pending}
-                for key,job in jobs.items():
-                    try:
-                        bars=candles(job.result()); hist[key]=(bars,'IBKR daily history');
-                        if bars: s.put(c,owner,'history',dict(bars=bars,source=hist[key][1],updated=s.now()),key)
-                    except ValueError: pass
-            for key,(bars,source) in hist.items():
-                bars=[b for b in bars if b['date']<=asof]
-                if len(bars)<50: missing.append(key); continue
-                for strat,direction,match in r.scans(bars):
-                    if not rule or rule==strat: found.append(make_signal(c,owner,key,strat,direction,bars[-1]['date'],bars[-1]['close'],match,source,market))
-            run=s.put(c,owner,'scan_runs',dict(symbols=keys,as_of=asof,strategy=rule or 'all',checked=len(keys)-len(missing),matches=len(found),missing=missing,signal_ids=[t['id'] for t in found],created=s.now()))
-            return {**run,'found':found}
+            universe=d.get('universe') or ('custom' if d.get('symbols') else 'auto')
+            if universe not in ('auto','sp500','us','watchlist','imported','custom'): raise ValueError('Invalid scan universe')
+            keys=list(dict.fromkeys(symbol(x) for x in re.split(r'[\s,]+',str(d.get('symbols','')).strip()) if x)) if universe=='custom' else []
+            if universe=='custom' and not 1<=len(keys)<=100: raise ValueError('Enter 1–100 tickers for the custom universe')
+            request=dict(strategy=strategy,date=asof,universe=universe,symbols=keys,fetch=d.get('fetch') is True)
+            return scanning.start(owner,lambda id,progress: scanning.run(owner,request,id,progress,BROKER,candles,make_signal))
         if route=='manual_signal':
             sym=symbol(d.get('symbol')); key=text(d.get('strategy'),50); direction=d.get('side'); side(direction); when=iso(d.get('date') or s.day()); price=number(d.get('price'),.000001); note=text(d.get('note'))
             if key not in CAT or when>s.day() or not note: raise ValueError('Select a strategy, historical date and verification notes')
@@ -415,7 +455,7 @@ class Web(BaseHTTPRequestHandler):
                     fill.update(exit=exit_price,exit_date=exit_date,exit_fees=exit_fees,status='Closed',pnl=round(side(fill['side'])*(exit_price-fill['entry'])*fill['qty']-exit_fees-fill['fees'],2))
                 after=s.put(c,target,'trades',fill,before['id'] if before else None)
             else: raise ValueError('Unknown admin command')
-            return s.put(c,'admin','audit',dict(action=action,owner=target,reason=note,actor=owner,date=s.now(),before=before,after=after))
+            return s.put(c,'admin','audit',dict(action=action,owner=target,reason=note,actor='admin',workspace=owner,date=s.now(),before=before,after=after))
         raise LookupError('Endpoint not found')
 
 def serve(on_start=None):

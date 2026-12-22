@@ -146,3 +146,28 @@ def portfolio_correlations(series):
             days=sorted(series[a].keys() & series[b].keys()); x=[series[a][d] for d in days]; y=[series[b][d] for d in days]
             if len(days)>2 and pstdev(x)>0 and pstdev(y)>0: rows.append({'pair':f'{a} / {b}','correlation':round(correlation(x,y),3),'observations':len(days)})
     return rows
+
+# Watchlist gates from the supplied Thinkorswim/TC2000 scans. Long and short can differ.
+# Each tuple is (volume lookback, minimum average shares, strict price floor).
+SCREEN_FILTERS = {
+    'trend': {'Long':(60,150000,2),'Short':(60,150000,10)},
+    'smr': {'Long':(60,150000,25),'Short':(60,150000,25)},
+    'bmr': {'Long':(60,150000,0),'Short':(60,150000,9.5)},
+    'cap': {'Long':(60,150000,0)},
+    'explosive': {'Long':(20,250000,5)},
+    'impulse': {'Long':(60,150000,0),'Short':(60,150000,10)},
+    **{key:{'Long':(50,100000,2),'Short':(50,100000,2)} for key in ('fs','flush','ibb','ucdc')},
+}
+MIN_BARS={'trend':203,'smr':60,'bmr':60,'cap':261,'base':365,'explosive':209,'impulse':200,'fs':50,'flush':50,'ibb':53,'ucdc':55}
+
+
+def eligibility(key,bars):
+    """Eligibility is measured as of the scan candle, never from today's screener quote."""
+    if len(bars)<MIN_BARS[key]: return None
+    rules=SCREEN_FILTERS.get(key)
+    if not rules: return {'Long','Short'}
+    out=set()
+    for direction,(window,volume,floor) in rules.items():
+        avg=mean(b['volume'] for b in bars[-window:]); price=bars[-1]['close']
+        if (avg>=volume if key=='bmr' else avg>volume) and (price>=floor if key=='bmr' else price>floor): out.add(direction)
+    return out

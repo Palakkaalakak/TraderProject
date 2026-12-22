@@ -41,6 +41,8 @@ def init():
         CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,owner TEXT NOT NULL,expires TEXT NOT NULL,demo INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS records(owner TEXT NOT NULL,kind TEXT NOT NULL,id TEXT NOT NULL,body TEXT NOT NULL, PRIMARY KEY(owner,kind,id));
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);''')
+        if 'elevated' not in {row['name'] for row in c.execute('PRAGMA table_info(sessions)')}:
+            c.execute('ALTER TABLE sessions ADD COLUMN elevated INTEGER NOT NULL DEFAULT 0')
         # Remove only obsolete anonymous demo records, never named workspaces.
         c.execute("DELETE FROM sessions WHERE demo=1")
         c.execute("DELETE FROM records WHERE owner LIKE 'demo:%'")
@@ -50,17 +52,17 @@ def init():
 
 def token_digest(token): return hashlib.sha256(token.encode()).hexdigest()
 
-def make_session(c,owner):
+def make_session(c,owner,elevated=False):
     token=secrets.token_urlsafe(32)
     expires=(datetime.now(timezone.utc)+timedelta(hours=12)).isoformat(timespec='seconds')
     c.execute('DELETE FROM sessions WHERE expires<?',(now(),))
-    c.execute('INSERT INTO sessions VALUES(?,?,?,0)',(token_digest(token),owner,expires))
+    c.execute('INSERT INTO sessions(token,owner,expires,demo,elevated) VALUES(?,?,?,0,?)',(token_digest(token),owner,expires,int(elevated)))
     return token
 
 def session(c,token):
     if not token: return None
-    r=c.execute('SELECT s.owner,a.admin FROM sessions s JOIN accounts a ON a.name=s.owner WHERE s.token=? AND s.expires>? AND s.demo=0 AND a.disabled=0',(token_digest(token),now())).fetchone()
-    return (r['owner'],bool(r['admin'])) if r else None
+    r=c.execute('SELECT s.owner,s.elevated FROM sessions s JOIN accounts a ON a.name=s.owner WHERE s.token=? AND s.expires>? AND s.demo=0 AND a.disabled=0',(token_digest(token),now())).fetchone()
+    return (r['owner'],bool(r['elevated'])) if r else None
 
 def ledger(c,owner,kind,portfolio):
     return [r for r in records(c,owner,kind) if r.get('portfolio','default')==portfolio]
