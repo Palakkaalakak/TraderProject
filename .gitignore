@@ -1,0 +1,5 @@
+.workspace/
+.vmi-reference/
+__pycache__/
+.venv/
+.env

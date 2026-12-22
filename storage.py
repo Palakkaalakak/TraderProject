@@ -1,0 +1,75 @@
+"""Account-isolated SQLite event storage, modeled on VMI's local workspace boundary."""
+from contextlib import contextmanager
+from datetime import datetime, timezone, timedelta
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+
+ROOT=Path(__file__).resolve().parent
+DATA=ROOT/'.workspace'
+NAME=re.compile(r'[a-z0-9][a-z0-9_-]{2,31}')
+
+def now(): return datetime.now(timezone.utc).isoformat(timespec='seconds')
+def day(): return now()[:10]
+
+def password_hash(password,salt=None):
+    salt=salt or secrets.token_hex(16)
+    digest=hashlib.scrypt(password.encode(),salt=bytes.fromhex(salt),n=2**14,r=8,p=1).hex()
+    return f'{salt}:{digest}'
+
+def verify(encoded,password): return hmac.compare_digest(encoded,password_hash(password,encoded.split(':')[0]))
+DUMMY=password_hash(secrets.token_hex())
+
+@contextmanager
+def db():
+    con=sqlite3.connect(DATA/'trader.sqlite3',timeout=10)
+    con.row_factory=sqlite3.Row
+    try:
+        with con: yield con
+    finally: con.close()
+
+def init():
+    DATA.mkdir(mode=0o700,exist_ok=True)
+    with db() as c:
+        c.executescript('''PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS accounts(name TEXT PRIMARY KEY,password TEXT NOT NULL,admin INTEGER NOT NULL DEFAULT 0,second TEXT,disabled INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,owner TEXT NOT NULL,expires TEXT NOT NULL,demo INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS records(owner TEXT NOT NULL,kind TEXT NOT NULL,id TEXT NOT NULL,body TEXT NOT NULL, PRIMARY KEY(owner,kind,id));
+        CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);''')
+        secret,second=os.getenv('TRADER_ADMIN_PASSWORD'),os.getenv('TRADER_ADMIN_SECOND_PASSWORD')
+        if secret and second and len(secret)>=12 and len(second)>=12 and secret!=second and not c.execute("SELECT 1 FROM accounts WHERE name='admin'").fetchone():
+            c.execute('INSERT INTO accounts(name,password,admin,second) VALUES(?,?,1,?)',('admin',password_hash(secret),password_hash(second)))
+
+def token_digest(token): return hashlib.sha256(token.encode()).hexdigest()
+
+def make_session(c,owner=None):
+    token=secrets.token_urlsafe(32); demo=owner is None
+    owner=owner or 'demo:'+secrets.token_hex(16)
+    expires=(datetime.now(timezone.utc)+timedelta(days=14 if demo else 0,hours=0 if demo else 12)).isoformat(timespec='seconds')
+    c.execute('DELETE FROM sessions WHERE expires<?',(now(),))
+    c.execute('INSERT INTO sessions VALUES(?,?,?,?)',(token_digest(token),owner,expires,demo))
+    return token,(owner,demo,False)
+
+def session(c,token):
+    if not token: return None
+    r=c.execute('SELECT s.*, a.admin,a.disabled FROM sessions s LEFT JOIN accounts a ON a.name=s.owner WHERE s.token=? AND expires>?',(token_digest(token),now())).fetchone()
+    if r and not r['disabled']: return r['owner'],bool(r['demo']),bool(r['admin'])
+    return None
+
+def put(c,owner,kind,body,id=None):
+    id=id or secrets.token_hex(8)
+    body={**body,'id':id}
+    c.execute('INSERT INTO records VALUES(?,?,?,?) ON CONFLICT(owner,kind,id) DO UPDATE SET body=excluded.body',(owner,kind,id,json.dumps(body,allow_nan=False)))
+    return body
+
+def get(c,owner,kind,id):
+    row=c.execute('SELECT body FROM records WHERE owner=? AND kind=? AND id=?',(owner,kind,id)).fetchone()
+    return json.loads(row[0]) if row else None
+
+def records(c,owner,kind):
+    return [json.loads(r[0]) for r in c.execute('SELECT body FROM records WHERE owner=? AND kind=? ORDER BY rowid DESC',(owner,kind))]
