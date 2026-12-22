@@ -12,16 +12,48 @@ def clean(x):
     return float(x) if isinstance(x,(int,float)) and math.isfinite(x) and x != -1 else None
 
 
+# Standard ports, Gateway first; the last successful port takes priority after a restart.
+DEFAULT_PORTS=(4002,4001,7497,7496)
+RETRY_SECONDS=2
+CONNECT_TIMEOUT=3
+
+
+def configured_ports(value):
+    if not value or value.strip().lower() in ('0','auto'): return DEFAULT_PORTS
+    port=int(value)
+    if not 1<=port<=65535: raise ValueError('Invalid port')
+    return (port,)
+
+
+def connection_problem(error):
+    if isinstance(error,ConnectionRefusedError): return 'No API listener or connection refused'
+    if isinstance(error,TimeoutError): return 'API handshake timed out; check login, API settings and client ID'
+    if isinstance(error,OSError): return 'Could not reach API socket'
+    return f'API connection failed ({type(error).__name__})'
+
+
 class MarketGateway:
     def __init__(self):
-        self.enabled=os.getenv('TRADER_IB_ENABLED')=='1'
-        self.status='Offline · configure IBKR locally'
+        self.enabled=os.getenv('TRADER_IB_ENABLED','0')=='1'
+        self.status='Off · run TraderLab alongside IB Gateway or TWS'
         self.snapshots=OrderedDict()
         self.jobs=set()
         self.lock=threading.Lock()
+        self.port=None
+        self.preferred=None
+        self.errors={}
+        self.generation=0
+        self.host=os.getenv('TRADER_IB_HOST','127.0.0.1')
         if self.enabled:
-            self.status='Connecting'
-            threading.Thread(target=self._run,daemon=True).start()
+            try:
+                self.ports=configured_ports(os.getenv('TRADER_IB_PORT'))
+                self.client_id=int(os.getenv('TRADER_IB_CLIENT_ID','47'))
+                self.data_type=int(os.getenv('TRADER_IB_DATA_TYPE','1'))
+                if self.client_id<1 or self.data_type not in (1,2,3,4): raise ValueError('Invalid IBKR settings')
+            except ValueError:
+                self.status='Check TRADER_IB_PORT, TRADER_IB_CLIENT_ID and TRADER_IB_DATA_TYPE'; return
+            self.status='Looking for IB Gateway or TWS…'
+            threading.Thread(target=self._run,daemon=True,name='ibkr-watchdog').start()
 
     def _run(self):
         try:
@@ -31,28 +63,56 @@ class MarketGateway:
         self.loop=asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
         self.ib=IB()
+        self.wake=asyncio.Event()
+        self.ib.disconnectedEvent += self._disconnected
         self.contracts={}; self.metadata={}; self.chains={}; self.streams=OrderedDict()
-        self.loop.create_task(self._watch())
-        self.loop.run_forever()
+        self.loop.run_until_complete(self._watch())
+
+    def _disconnected(self):
+        if self.port is not None:
+            self.port=None
+            self.status='IBKR closed the connection · reconnecting…'
+            self.wake.set()
+
+    async def _connect_once(self):
+        ports=tuple(dict.fromkeys((self.preferred,*self.ports))) if self.preferred in self.ports else self.ports
+        self.errors={}
+        for port in ports:
+            try:
+                # Bound the whole connect, not just the TCP open. A hung endpoint must not block the next port.
+                await asyncio.wait_for(self.ib.connectAsync(self.host,port,clientId=self.client_id,timeout=CONNECT_TIMEOUT,readonly=True),CONNECT_TIMEOUT+1)
+                self.ib.reqMarketDataType(self.data_type)
+            except Exception as error:
+                self.errors={**self.errors,port:connection_problem(error)}
+                self.ib.disconnect()
+                continue
+            self.streams.clear(); self.chains.clear(); self.metadata.clear(); self.contracts.clear()
+            self.generation+=1
+            self.port=self.preferred=port
+            self.status=f'Connected · read only · port {port}'
+            return True
+        return False
 
     async def _watch(self):
-        host=os.getenv('TRADER_IB_HOST','127.0.0.1')
-        port=int(os.getenv('TRADER_IB_PORT','7497'))
         while True:
-            if not self.ib.isConnected():
-                self.status='Connecting'
-                try:
-                    await self.ib.connectAsync(host,port,clientId=int(os.getenv('TRADER_IB_CLIENT_ID','47')),timeout=4,readonly=True)
-                    self.ib.reqMarketDataType(int(os.getenv('TRADER_IB_DATA_TYPE','1')))
-                    self.streams.clear(); self.chains.clear(); self.metadata.clear(); self.contracts.clear()
-                    self.status='Connected · read only'
-                except Exception:
-                    self.status='Disconnected · check TWS or Gateway'
-            await asyncio.sleep(4)
+            self.wake.clear()
+            if not self.connected:
+                self.port=None
+                self.status='Looking for IB Gateway or TWS…'
+                if not await self._connect_once():
+                    self.status='Waiting for IB Gateway or TWS · retrying automatically'
+            try:
+                await asyncio.wait_for(self.wake.wait(),RETRY_SECONDS)
+            except TimeoutError:
+                pass
 
     @property
     def connected(self):
-        return hasattr(self,'ib') and self.ib.isConnected()
+        return self.port is not None and self.ib.isConnected()
+
+    def info(self):
+        return dict(status=self.status,connected=self.connected,enabled=self.enabled,port=self.port,
+                    ports=list(getattr(self,'ports',())),errors=self.errors.copy())
 
     async def _stock(self,symbol):
         from ib_async import Stock
@@ -93,22 +153,26 @@ class MarketGateway:
         with self.lock:
             if self.connected and key not in self.jobs and len(self.jobs)<4:
                 current=self.snapshots.get(key,{})
-                if time.time()-current.get('at',0)>1.8:
+                if current.get('generation')!=self.generation or time.time()-current.get('at',0)>1.8:
                     self.jobs.add(key)
                     asyncio.run_coroutine_threadsafe(self._update(key),self.loop)
             snap=self.snapshots.get(key,{})
-            rows=[dict(r,quality=('Stale' if not self.connected or (r.get('quote_at') and time.time()-r['quote_at']>25) else r['quality'])) for r in snap.get('rows',[])]
+            rows=[dict(r,quality=('Stale' if not self.connected or snap.get('generation')!=self.generation or (r.get('quote_at') and time.time()-r['quote_at']>25) else r['quality'])) for r in snap.get('rows',[])]
             return {**snap,'rows':rows,'loading':key in self.jobs,'source':'IBKR','status':self.status}
 
     async def _update(self,key):
-        try: await asyncio.wait_for(self._load(key),12)
+        generation=self.generation
+        try: await asyncio.wait_for(self._load(key,generation),12)
         except Exception:
             with self.lock:
-                self.snapshots[key]={**self.snapshots.get(key,{}),'at':time.time(),'error':'IBKR chain unavailable or timed out. Check contract, permissions and market-data subscription.'}
+                if self.connected and generation==self.generation:
+                    old=self.snapshots.get(key,{})
+                    rows=[dict(r,quality='Stale') for r in old.get('rows',[])]
+                    self.snapshots[key]={**old,'rows':rows,'generation':generation,'at':time.time(),'error':'IBKR chain unavailable or timed out. Check contract, permissions and market-data subscription.'}
         finally:
             with self.lock: self.jobs.discard(key)
 
-    async def _load(self,key):
+    async def _load(self,key,generation):
         from ib_async import Option
         symbol,requested=key
         stock=await self._stock(symbol)
@@ -126,7 +190,7 @@ class MarketGateway:
         for _ in range(8):
             if spot and spot>0: break
             await asyncio.sleep(.2); spot=clean(ut.marketPrice()) or clean(ut.close)
-        result=dict(at=time.time(),expiry=expiry,expiries=dates,spot=spot,rows=[])
+        result=dict(generation=generation,at=time.time(),expiry=expiry,expiries=dates,spot=spot,rows=[])
         if spot and spot>0:
             strikes=sorted(sorted(p.strikes,key=lambda k:abs(k-spot))[:12])
             ck=(symbol,expiry,tuple(strikes))
@@ -146,5 +210,6 @@ class MarketGateway:
             if not result['rows']: result['error']='No contracts qualified in this strike window.'
         else: result['error']='Waiting for an underlying quote. Check IBKR entitlements.'
         with self.lock:
+            if not self.connected or generation!=self.generation: return
             self.snapshots[key]=result; self.snapshots.move_to_end(key)
             while len(self.snapshots)>80: self.snapshots.popitem(last=False)

@@ -308,6 +308,7 @@ class Web(BaseHTTPRequestHandler):
                 for t in positions:
                     sectors[t['sector']]+=t['entry']*t['qty']; sym=t['symbol']; bars,_=history(c,owner,sym); series[sym]={b['date']:b['close']/a['close']-1 for a,b in zip(bars[-61:],bars[-60:])} if len(bars)>=61 else {b['date']:b['close']/a['close']-1 for a,b in zip(bars,bars[1:])}
                 return dict(positions=positions,sectors=sectors,correlation=r.portfolio_correlations(series))
+            if route=='broker_status': return BROKER.info()
             if route=='health':
                 histories=s.records(c,owner,'history')
                 return dict(broker=BROKER.status,connected=BROKER.connected,mode='Private workspace',histories=[{**{k:v for k,v in h.items() if k!='bars'},'count':len(h['bars']),'last':h['bars'][-1]['date'],'weekday_gaps':sum((date.fromisoformat(b['date'])-date.fromisoformat(a['date'])).days>3 for a,b in zip(h['bars'],h['bars'][1:]))} for h in histories])

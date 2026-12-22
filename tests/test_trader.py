@@ -1,3 +1,4 @@
+import asyncio
 import json
 from datetime import date, timedelta
 import random
@@ -12,10 +13,65 @@ from urllib.request import HTTPCookieProcessor, Request, build_opener
 from unittest.mock import patch
 
 import app
+import broker
 import github_workspace as gh
 import universes
 import research as r
 import storage as s
+
+
+class BrokerTests(unittest.IsolatedAsyncioTestCase):
+    def test_port_config(self):
+        self.assertEqual(broker.configured_ports(None),(4002,4001,7497,7496))
+        self.assertEqual(broker.configured_ports('auto'),broker.DEFAULT_PORTS)
+        self.assertEqual(broker.configured_ports('4050'),(4050,))
+        with self.assertRaises(ValueError): broker.configured_ports('65536')
+
+    async def test_watchdog_late_start_disconnect_and_reconnect(self):
+        with patch.dict('os.environ',{'TRADER_IB_ENABLED':'0'}):
+            gateway=broker.MarketGateway()
+        gateway.ports=broker.DEFAULT_PORTS
+        gateway.client_id=47; gateway.data_type=1; gateway.wake=asyncio.Event()
+        gateway.streams={}; gateway.chains={}; gateway.metadata={}; gateway.contracts={}
+        calls=[]
+        class MockIB:
+            active_port=None
+            ready=False
+            async def connectAsync(self,host,port,**settings):
+                calls.append((port,settings))
+                if port!=self.active_port: raise ConnectionRefusedError()
+                self.ready=True
+            def reqMarketDataType(self,value): self.data_type=value
+            def isConnected(self): return self.ready
+            def disconnect(self): self.ready=False; gateway._disconnected()
+        gateway.ib=MockIB()
+        async def wait_for(check):
+            for _ in range(100):
+                if check(): return
+                await asyncio.sleep(.005)
+            self.fail('Watchdog did not reach expected state')
+        with patch.object(broker,'RETRY_SECONDS',.03):
+            task=asyncio.create_task(gateway._watch())
+            try:
+                await wait_for(lambda: len(gateway.errors)==4)
+                gateway.ib.active_port=4001
+                await wait_for(lambda: gateway.connected)
+                self.assertEqual(gateway.info()['port'],4001)
+                self.assertTrue(all(settings['readonly'] for _,settings in calls))
+                gateway.streams['old']=True
+                before=len(calls)
+                gateway.ib.active_port=None
+                gateway.ib.disconnect()
+                self.assertFalse(gateway.connected)
+                await wait_for(lambda: len(calls)>before)
+                self.assertEqual(calls[before][0],4001)
+                gateway.ib.active_port=4002
+                await wait_for(lambda: gateway.generation==2)
+                self.assertEqual(gateway.info()['port'],4002)
+                self.assertEqual(gateway.streams,{})
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError): await task
 
 
 class ResearchTests(unittest.TestCase):
