@@ -118,6 +118,7 @@ def prepare(c,owner,demo,data,backfill=False):
 
 def optimize(c,owner,demo,data):
     key=text(data.get('strategy'),50); ver=text(data.get('version'),24) or '1.0'; hold=integer(data.get('hold',10),2,60); cost=number(data.get('cost_bps',5),0,1000); delta=number(data.get('delta',10),1,80)/100
+    capital=number(data.get('capital',100000),100,100000000); margin_risk=number(data.get('margin_risk',1),.01,10); margin_rate=number(data.get('margin_rate',7),0,100); borrow_rate=number(data.get('borrow_rate',3),0,100)
     selected=[]; missing=0
     for t in s.records(c,owner,'trades'):
         if t['status']!='Closed' or (key and (t['strategy']!=key or t['version']!=ver)): continue
@@ -125,8 +126,8 @@ def optimize(c,owner,demo,data):
         if len(bars)!=hold: missing+=1; continue
         risk=abs(t['entry']-t['stop']); sign=side(t['side']); distance=abs(t['target']-t['entry']); entry=t['entry']
         if not risk: continue
-        vals=[r.simulate(bars,sign,entry,t['stop'],entry+sign*distance*k,entry*cost/10000+t['fees']/t['qty'],hold)/risk for k in (1-delta,1,1+delta)]
-        selected.append(dict(id=t['id'],date=t['date'],end=bars[-1]['date'],regime=t['regime'],values=vals,source=source))
+        outcomes=[r.bracket(bars,sign,entry,t['stop'],entry+sign*distance*k,entry*cost/10000+(t['fees']+t.get('exit_fees',0))/t['qty'],hold) for k in (1-delta,1,1+delta)]
+        selected.append(dict(id=t['id'],date=t['date'],end=bars[-1]['date'],regime=t['regime'],values=[x['pnl']/risk for x in outcomes],source=source,entry=entry,risk=risk,side=sign,pnl=outcomes[1]['pnl'],bars=outcomes[1]['bars']))
     if not selected: raise ValueError('No eligible closed trades with a complete bar window. Import history or use the demo.')
     selected.sort(key=lambda t:t['date']); days=sorted({x['date'] for x in selected}); windows=[]
     def stats(rows,i):
@@ -135,7 +136,7 @@ def optimize(c,owner,demo,data):
         end=min(len(days),start+max(1,len(days)//5)); train=[x for x in selected if x['end']<days[start]]; test=[x for x in selected if x['date'] in days[start:end]]
         if len(train)<3 or not test: continue
         best=max((1,0,2),key=lambda j:stats(train,j)['avg']); windows.append(dict(start=days[start],end=days[end-1],choice=best,train=stats(train,best),test=stats(test,best),baseline=stats(test,1)))
-    return s.put(c,owner,'experiments',dict(name=text(data.get('name'),80) or 'Take-profit sensitivity',strategy=key or 'All equity strategies',version=ver,hold=hold,cost=cost,delta=delta,created=s.now(),missing=missing,samples=selected,windows=windows,results=[stats(selected,i) for i in range(3)],regimes={g:stats([x for x in selected if x['regime']==g],1) for g in sorted({x['regime'] for x in selected})}))
+    return s.put(c,owner,'experiments',dict(name=text(data.get('name'),80) or 'Take-profit sensitivity',strategy=key or 'All equity strategies',version=ver,hold=hold,cost=cost,delta=delta,created=s.now(),missing=missing,samples=selected,windows=windows,margin=dict(capital=capital,risk_pct=margin_risk,apr=margin_rate,short_apr=borrow_rate,rows=r.margin_scenarios(selected,capital,margin_risk,margin_rate,borrow_rate)),results=[stats(selected,i) for i in range(3)],regimes={g:stats([x for x in selected if x['regime']==g],1) for g in sorted({x['regime'] for x in selected})}))
 
 def demo_chain(sym,expiry):
     spot=r.SYMBOLS.get(sym,(100,''))[0]; base=round(spot/5)*5

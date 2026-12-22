@@ -32,6 +32,14 @@ class ResearchTests(unittest.TestCase):
         for n in (0,49,50,51,52,53,55,60,200,203,208,209,261,365,400):
             self.assertIsInstance(r.scans(bars[:n]),list)
 
+    def test_margin_caps_and_financing(self):
+        sample=dict(entry=100,risk=.10,side=1,pnl=1,bars=10)
+        cash,two,four=r.margin_scenarios([sample],10000,1,10,3)
+        self.assertEqual(cash['average_debit'],0)
+        self.assertEqual(two['max_notional'],20000)
+        self.assertEqual(four['max_notional'],40000)
+        self.assertAlmostEqual(two['mean'],200-10000*.1*10/252,places=2)
+
     def test_history_rejects_duplicate_or_invalid_range(self):
         bar=dict(date='2026-01-02',open=100,high=101,low=99,close=100,volume=5)
         with self.assertRaises(ValueError): app.candles([bar,bar])

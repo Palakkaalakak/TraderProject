@@ -126,15 +126,38 @@ def excursions(bars, entry, side, start, end, follow=5, exit_price=None):
         return {'mfe':round(max(0,max(signs)),4),'mae':round(max(0,-min(signs)),4),'bars':len(group)}
     return {'during':calc(during,entry),'after':calc(after,exit_price if exit_price is not None else entry),'follow':after}
 
-def simulate(bars, side, entry, stop, target, cost=0, hold=10):
-    """First-touch bracket; stop first on ambiguous bars and adverse gaps cross at open."""
+def bracket(bars, side, entry, stop, target, cost=0, hold=10):
+    """Return first-touch outcome and holding sessions; stop first on ambiguous bars."""
     window=bars[:hold]
     if not window: return None
-    for b in window:
+    for elapsed,b in enumerate(window,1):
         s,t=(b['low']<=stop,b['high']>=target) if side==1 else (b['high']>=stop,b['low']<=target)
-        if s: return side*((min(stop,b['open']) if side==1 else max(stop,b['open']))-entry)-cost
-        if t: return side*(target-entry)-cost
-    return side*(window[-1]['close']-entry)-cost
+        if s:
+            price=min(stop,b['open']) if side==1 else max(stop,b['open'])
+            return {'pnl':side*(price-entry)-cost,'bars':elapsed,'exit':'Stop'}
+        if t: return {'pnl':side*(target-entry)-cost,'bars':elapsed,'exit':'Target'}
+    return {'pnl':side*(window[-1]['close']-entry)-cost,'bars':len(window),'exit':'Time'}
+
+
+def simulate(bars, side, entry, stop, target, cost=0, hold=10):
+    result=bracket(bars,side,entry,stop,target,cost,hold)
+    return result['pnl'] if result else None
+
+
+def margin_scenarios(samples, capital, risk_pct, apr, borrow_apr):
+    """Independent fixed-capital what-ifs, not a portfolio or a broker margin schedule."""
+    rows=[]
+    for cap in (1,2,4):
+        outcomes=[]; borrowed=[]; notionals=[]
+        for x in samples:
+            qty=min(math.floor(capital*risk_pct/100/x['risk']),math.floor(capital*cap/x['entry']))
+            if qty<=0: continue
+            notional=qty*x['entry']; debit=max(0,notional-capital) if x['side']==1 else 0
+            fee=(debit*apr+(notional*borrow_apr if x['side']==-1 else 0))/100*x['bars']/252
+            outcomes.append(qty*x['pnl']-fee); borrowed.append(debit); notionals.append(notional)
+        rows.append(dict(cap=cap,n=len(outcomes),mean=round(mean(outcomes),2) if outcomes else None,win=round(100*sum(v>0 for v in outcomes)/len(outcomes),1) if outcomes else None,average_debit=round(mean(borrowed),2) if outcomes else None,max_notional=round(max(notionals),2) if outcomes else None))
+    return rows
+
 
 def portfolio_correlations(series):
     rows=[]; keys=list(series)
