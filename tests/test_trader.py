@@ -377,7 +377,7 @@ class ApiTests(unittest.TestCase):
             second=self.run_direct_scan('speed',history,['AAA','BBB','CCC'])
             self.assertEqual(second['cached'],3)
             self.assertEqual(len(history.calls),3)
-        with s.db() as c: self.assertEqual(len(s.get(c,'speed','history','AAA')['bars']),90)
+        with s.db() as c: self.assertEqual(len(s.cached_broker_history(c,'AAA')['bars']),90)
 
     def test_scan_deadline_saves_completed_tickers(self):
         bars=[dict(date=(date(2026,1,1)+timedelta(days=i)).isoformat(),open=100,high=105,low=95,close=101,volume=250000) for i in range(90)]
@@ -394,8 +394,79 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(report['unfinished'],['SLOW'])
         self.assertEqual(report['checked'],1)
         with s.db() as c:
-            self.assertIsNotNone(s.get(c,'deadline','history','FAST'))
+            self.assertIsNotNone(s.cached_broker_history(c,'FAST'))
             self.assertIsNotNone(s.get(c,'deadline','scan_runs',report['id']))
+
+    def test_cold_fetch_overlaps_cached_evaluation_and_is_shared(self):
+        bars=[dict(date=(date(2026,3,31)-timedelta(days=59-i)).isoformat(),open=100,high=105,low=95,close=101,volume=250000) for i in range(60)]
+        begun=threading.Event(); evaluated=threading.Event()
+        class Market:
+            connected=True
+            calls=[]
+            def history(self,key,**kwargs):
+                self.calls.append(key); begun.set()
+                evaluated.wait(1)
+                return bars
+        with s.db() as db: s.put(db,'pipeline','history',dict(bars=bars,source='Imported CSV'),'WARM')
+        original=r.grade_matches
+        def measure(data,*args):
+            self.assertTrue(begun.wait(.4),'cold IO should start before cache evaluation finishes')
+            evaluated.set()
+            return original(data,*args)
+        market=Market()
+        with patch.object(r,'grade_matches',side_effect=measure), patch.multiple(scanning,SAVE_RESERVE=.05,NEXT_REQUEST=0):
+            first=self.run_direct_scan('pipeline',market,['COLD','WARM'])
+            self.assertEqual((first['cached'],first['fetched']), (1,1))
+        with s.db() as db:
+            self.assertEqual(s.market_history(db,'another','COLD')['bars'],bars)
+            self.assertIsNone(s.market_history(db,'another','WARM'))
+            priv=[{**bars[-1],'close':102}]
+            s.put(db,'another','history',dict(bars=priv,source='Imported CSV'),'COLD')
+            self.assertEqual(s.market_history(db,'another','COLD')['bars'],priv)
+        with patch.multiple(scanning,SAVE_RESERVE=.05,NEXT_REQUEST=0):
+            second=self.run_direct_scan('third',market,['COLD'])
+        self.assertEqual((market.calls,second['broker_cache_reused']),(['COLD'],1))
+
+    def test_legacy_cache_migration_keeps_imports_private(self):
+        with s.db() as db:
+            s.put(db,'previous','history',dict(bars=[{'date':'2025-01-06'}],source='IBKR daily history'),'LEGACY')
+            s.put(db,'previous','history',dict(bars=[{'date':'2025-01-06'}],source='Imported CSV'),'PRIVATE')
+        s.init()
+        with s.db() as db:
+            self.assertIsNone(s.get(db,'previous','history','LEGACY'))
+            self.assertIsNotNone(s.market_history(db,'second','LEGACY'))
+            self.assertIsNone(s.market_history(db,'second','PRIVATE'))
+            self.assertIsNotNone(s.market_history(db,'previous','PRIVATE'))
+
+    def test_named_option_ticket_validates_structure_and_price_limit(self):
+        c=self.client(); self.call(c,'signup',{'name':'namedoptions','password':'named-options-password'})
+        portfolio=self.call(c,'portfolio',{'name':'Options','capital':30000})['id']
+        chain=jade_fixture(time.time()); expiry=chain['expiry']; day=f'{expiry[:4]}-{expiry[4:6]}-{expiry[6:]}'
+        req=dict(portfolio=portfolio,strategy='bull-call',symbol='SPY',expiry=day,qty=1,strikes=[101,103],fees=1)
+        names={x['key'] for x in self.call(c,'option_templates')}
+        self.assertTrue({'wheel-put','wheel-call','c2d','collar','earnings-call','earnings-put','synthetic-short'}<=names)
+        with patch.object(app.BROKER,'chain',return_value=chain):
+            self.call(c,'option_ticket',{**req,'strikes':[103,101]},400)
+            self.assertFalse(self.call(c,'option_ticket',{**req,'qty':4})['available'])
+            t=self.call(c,'option_ticket',req)
+            self.assertEqual(t['payoff'],dict(best=79,worst=-121,breakevens=[102.21]))
+            self.call(c,'option',{**req,'min_cash':-120,'reviewed':True},400)
+            book=self.call(c,'option',{**req,'min_cash':-121,'reviewed':True})
+            self.call(c,'lifecycle',dict(portfolio=portfolio,id=book['id'],event='Close',leg=0,premium=2),400)
+            mark=self.call(c,f'option_mark?id={book["id"]}&portfolio={portfolio}')
+            self.assertEqual(mark['close_cash'],95)
+            closed=self.call(c,'lifecycle',dict(portfolio=portfolio,id=book['id'],event='PackageClose',max_debit=-90))
+            self.assertEqual(closed['status'],'Closed')
+
+    def test_multi_expiry_settlement_preserves_deferred_leg(self):
+        near='2026-01-09'; far='2099-01-17'; legs=[dict(index=0,expiry=near,right='C',strike=100,qty=-1,status='Open'),dict(index=1,expiry=far,right='C',strike=95,qty=1,status='Open')]
+        book=dict(id='settleexample',symbol='TST',strategy='diagonal',legs=legs,events=[],opening_cash=-400,status='Open')
+        self.assertIsNone(r.option_payoff(legs,-400))
+        with s.db() as db:
+            result=app.option_event(db,'namedoptions',book,'Settle',dict(spot=105,note='Observed settlement'))
+        self.assertEqual([l['status'] for l in result['legs']],['Assign','Open'])
+        self.assertEqual(result['events'][0]['shares'],-100)
+        self.assertEqual(result['events'][0]['effective'],near)
 
     def test_encrypted_github_setup_sync_and_restore(self):
         class FakeGitHub:

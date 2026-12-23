@@ -195,7 +195,7 @@ def eligibility(key,bars):
 # Observations used by the rules, independently of EMA initialization and research retention.
 HISTORY_PROFILE = {
     'trend': (4, 203), 'smr': (3, 60), 'bmr': (131, 50), 'cap': (131, 261),
-    'base': (365, 304), 'explosive': (61, 209), 'impulse': (16, 460),
+    'base': (365, 304), 'explosive': (61, 209), 'impulse': (16, 252),
     'fs': (6, 50), 'flush': (11, 60), 'ibb': (7, 53), 'ucdc': (6, 74),
 }
 RULESET = 'daily-grades-v1'
@@ -430,3 +430,59 @@ def package_close(chain,legs,now):
         if price is None or row.get(side+'_size',0)<abs(leg['qty']): return None
         results.append((price,row[side+'_at']))
     return results
+
+
+# Leg order is part of each named template: role, option right, signed ratio,
+# expiry group (0 = near). This is structure validation, not course trade approval.
+OPTION_TEMPLATES = {
+    'long-call': ('Long call', 'bull-call', [('Buy call','C',1,0)]),
+    'long-put': ('Long put', 'bear-put', [('Buy put','P',1,0)]),
+    'protective-put': ('Protective put', 'bear-put', [('Buy protective put','P',1,0)]),
+    'covered': ('Covered call', 'covered', [('Sell covered call','C',-1,0)]),
+    'cash-secured': ('Cash-secured put', 'cash-secured', [('Sell cash-secured put','P',-1,0)]),
+    'wheel-put': ('Wheel · short put stage', 'wheel', [('Sell cash-secured put','P',-1,0)]),
+    'wheel-call': ('Wheel · covered call stage', 'wheel', [('Sell covered call','C',-1,0)]),
+    'bull-call': ('Bull call spread', 'bull-call', [('Buy lower call','C',1,0),('Sell higher call','C',-1,0)]),
+    'bear-put': ('Bear put spread', 'bear-put', [('Buy higher put','P',1,0),('Sell lower put','P',-1,0)]),
+    'bull-put': ('Bull put credit spread', 'credit', [('Buy lower put','P',1,0),('Sell higher put','P',-1,0)]),
+    'bear-call': ('Bear call credit spread', 'credit', [('Sell lower call','C',-1,0),('Buy higher call','C',1,0)]),
+    'iron': ('Iron condor', 'iron', [('Buy lower put','P',1,0),('Sell upper put','P',-1,0),('Sell lower call','C',-1,0),('Buy upper call','C',1,0)]),
+    'crouching': ('Crouching Bull', 'crouching', [('Sell near put','P',-1,0),('Buy deferred call','C',1,1),('Sell higher deferred call','C',-1,1)]),
+    'diagonal': ('Call diagonal', 'diagonal', [('Sell near call','C',-1,0),('Buy lower deferred call','C',1,1)]),
+    'hammer': ('DS Hammer', 'hammer', [('Sell near call','C',-1,0),('Buy lower deferred call','C',1,1)]),
+    'c2d': ('C2D · starting calendar', 'c2d', [('Sell near call','C',-1,0),('Buy deferred call','C',1,1)]),
+    'calendar-call': ('Call calendar', 'calendar', [('Sell near call','C',-1,0),('Buy deferred call','C',1,1)]),
+    'calendar-put': ('Put calendar', 'calendar', [('Sell near put','P',-1,0),('Buy deferred put','P',1,1)]),
+    'synthetic-long': ('Synthetic long', 'calendar', [('Buy call','C',1,0),('Sell put','P',-1,0)]),
+    'synthetic-short': ('Synthetic short', 'calendar', [('Sell call','C',-1,0),('Buy put','P',1,0)]),
+    'bull-bang': ('Bull Bang', 'earnings', [('Buy protective put','P',1,0),('Sell higher put','P',-1,0),('Buy call','C',1,0)]),
+    'collar': ('Bull Bang Collar', 'diagonal', [('Sell near call','C',-1,0),('Buy deferred protective put','P',1,1),('Sell higher deferred put','P',-1,1),('Buy deferred call','C',1,1)]),
+    'earnings-call': ('Earnings Probability · calls', 'earnings', [('Buy lowest call','C',1,0),('Sell middle calls','C',-3,0),('Buy highest calls','C',2,0)]),
+    'earnings-put': ('Earnings Probability · puts', 'earnings', [('Buy highest put','P',1,0),('Sell middle puts','P',-3,0),('Buy lowest puts','P',2,0)]),
+}
+SHARE_TEMPLATES={'covered','wheel-call','protective-put'}
+
+
+def valid_option_strikes(key, x):
+    if key in ('bull-call','bull-put','bear-call','iron','bull-bang','earnings-call'): return all(a<b for a,b in zip(x,x[1:]))
+    if key in ('bear-put','earnings-put','diagonal'): return all(a>b for a,b in zip(x,x[1:]))
+    if key=='hammer': return x[0]>=x[1]
+    if key in ('calendar-call','calendar-put','c2d','synthetic-long','synthetic-short'): return x[0]==x[1]
+    if key=='crouching': return x[0]<x[1]<x[2]
+    if key=='collar': return x[1]<x[2]<x[3]<x[0] and x[2]-x[1]<=10
+    return True
+
+
+def option_payoff(legs,cash,shares=0,basis=None):
+    if len({l['expiry'] for l in legs})!=1: return None
+    def payoff(spot):
+        return cash+shares*(spot-(basis or 0))+sum(l['qty']*100*max(0,(spot-l['strike'])*(1 if l['right']=='C' else -1)) for l in legs)
+    points=sorted({0,*[l['strike'] for l in legs]})
+    values=[payoff(x) for x in points]
+    tail=shares+100*sum(l['qty'] for l in legs if l['right']=='C')
+    roots=[]
+    for a,b,pa,pb in zip(points,points[1:],values,values[1:]):
+        if pa*pb<0: roots.append(a+(b-a)*(-pa)/(pb-pa))
+    if tail and values[-1]*tail<0: roots.append(points[-1]-values[-1]/tail)
+    return dict(best=round(max(values),2) if tail<=0 else None, worst=round(min(values),2) if tail>=0 else None,
+                breakevens=sorted({round(x,4) for x in roots+[p for p,v in zip(points,values) if abs(v)<.000001]}))

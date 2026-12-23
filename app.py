@@ -23,7 +23,7 @@ import storage as s
 from broker import MarketGateway
 import github_workspace as gh
 
-CAT={x[0]:{'key':x[0],'name':x[1],'source':x[2],'rule':x[3],'version':'1.0','screen':not x[3].startswith('Manual:')} for x in r.CATALOG}
+CAT={x[0]:{'key':x[0],'name':x[1],'source':x[2],'rule':x[3],'version':'1.0','screen':x[0] in r.MIN_BARS} for x in r.CATALOG}
 BROKER=MarketGateway()
 ATTEMPTS={}; CHALLENGES={}; AUTH_LOCK=threading.Lock()
 
@@ -60,7 +60,7 @@ def candles(rows):
     return [by[k] for k in sorted(by)]
 
 def history(c,owner,sym):
-    item=s.get(c,owner,'history',sym)
+    item=s.market_history(c,owner,sym)
     return (item['bars'],item['source']) if item else ([], 'No history')
 
 def versions(c,owner): return list(CAT.values())+s.records(c,owner,'versions')
@@ -272,7 +272,7 @@ class Web(BaseHTTPRequestHandler):
     def api(self,c,owner,admin,path,d,post):
         route=path.removeprefix('/api/')
         portfolio=None
-        if route in ('dashboard','trades','option','experiments','review','portfolio','export','size','trade','close','experiment','lifecycle','jade_position'):
+        if route in ('dashboard','trades','option','experiments','review','portfolio','export','size','trade','close','experiment','lifecycle','jade_position','option_ticket','option_mark'):
             shared_export=route=='export' and d.get('kind') in ('signals','watchlist','scan_runs')
             if not shared_export and not (post and route=='portfolio' and d.get('action','create')=='create'):
                 if portfolios(c,owner) or d.get('portfolio'):
@@ -290,7 +290,7 @@ class Web(BaseHTTPRequestHandler):
             if route=='strategy_guide':
                 key=text(d.get('key'),50)
                 if key not in CAT: raise LookupError('Unknown strategy')
-                return {'sections':guides.guide(key),'strategy':CAT[key],'filters':r.SCREEN_FILTERS.get(key),'minimum_bars':r.MIN_BARS.get(key),'grades':r.GRADE_RULES.get(key),'history_profile':r.HISTORY_PROFILE.get(key),'history_by_grade':[r.history_bars(key,g) for g in range(1,len(r.GRADE_RULES.get(key,()))+1)]}
+                return {'sections':guides.guide(key),'strategy':CAT[key],'filters':r.SCREEN_FILTERS.get(key),'minimum_bars':r.MIN_BARS.get(key),'grades':r.GRADE_RULES.get(key),'history_profile':r.HISTORY_PROFILE.get(key),'history_by_grade':[r.history_bars(key,g) for g in range(1,len(r.GRADE_RULES.get(key,()))+1)],'eligibility_bars':r.history_bars(key,1,True) if key in r.MIN_BARS else None}
             if route=='strategies': return versions(c,owner)
             if route in ('signals','watchlist','scan_runs'): return s.records(c,owner,route)
             if route=='scan_watchlists': return s.records(c,owner,'scan_watchlists')
@@ -301,6 +301,12 @@ class Web(BaseHTTPRequestHandler):
                 sym=symbol(d.get('symbol')); expiry=text(d.get('expiry'),10).replace('-','')
                 if expiry and not re.fullmatch(r'\d{8}',expiry): raise ValueError('Invalid expiration')
                 return BROKER.chain(sym,expiry)
+            if route=='option_templates':
+                return [dict(key=k,name=v[0],guide=v[1],roles=v[2],shares=k in r.SHARE_TEMPLATES) for k,v in r.OPTION_TEMPLATES.items()]
+            if route=='option_mark':
+                book=s.get(c,owner,'option',text(d.get('id'),40))
+                if not book or not book.get('strategy') or book.get('portfolio','default')!=portfolio: raise LookupError('Position not found')
+                return option_mark(book)
             if route=='jade_scan':
                 sym=symbol(d.get('symbol')); expiry=text(d.get('expiry'),10).replace('-','')
                 if expiry and not re.fullmatch(r'\d{8}',expiry): raise ValueError('Invalid expiration')
@@ -329,8 +335,10 @@ class Web(BaseHTTPRequestHandler):
                 return dict(positions=positions,sectors=sectors,correlation=r.portfolio_correlations(series))
             if route=='broker_status': return BROKER.info()
             if route=='health':
-                histories=s.records(c,owner,'history')
-                return dict(broker=BROKER.status,connected=BROKER.connected,mode='Private workspace',histories=[{**{k:v for k,v in h.items() if k!='bars'},'count':len(h['bars']),'last':h['bars'][-1]['date'],'weekday_gaps':sum((date.fromisoformat(b['date'])-date.fromisoformat(a['date'])).days>3 for a,b in zip(h['bars'],h['bars'][1:]))} for h in histories])
+                histories=s.records(c,owner,'history'); private={h['id'] for h in histories}
+                shared=c.execute("SELECT symbol,json_array_length(body,'$.bars'),json_extract(body,'$.bars[#-1].date'),json_extract(body,'$.updated') FROM broker_history ORDER BY symbol")
+                summaries=[dict(id=key,count=count,last=last,updated=updated,source='IBKR daily history',weekday_gaps=None) for key,count,last,updated in shared if key not in private]
+                return dict(broker=BROKER.status,connected=BROKER.connected,mode='Private workspace',histories=summaries+[{**{k:v for k,v in h.items() if k!='bars'},'count':len(h['bars']),'last':h['bars'][-1]['date'],'weekday_gaps':sum((date.fromisoformat(b['date'])-date.fromisoformat(a['date'])).days>3 for a,b in zip(h['bars'],h['bars'][1:]))} for h in histories])
             if route=='admin':
                 if not admin: raise PermissionError('Administrator only')
                 row=c.execute("SELECT value FROM settings WHERE key='signup_closed'").fetchone()
@@ -428,9 +436,21 @@ class Web(BaseHTTPRequestHandler):
             sym=symbol(d.get('symbol'))
             if d.get('remove'): c.execute('DELETE FROM records WHERE owner=? AND kind=? AND id=?',(owner,'watchlist',sym)); return {'removed':True}
             return s.put(c,owner,'watchlist',dict(symbol=sym,note=text(d.get('note')),date=s.day()),sym)
+        if route=='option_ticket': return option_ticket(c,owner,portfolio,d)
         if route=='option':
             c.execute('BEGIN IMMEDIATE'); legs=d.get('legs',[])
             if d.get('strategy')=='jade': return open_jade(c,owner,portfolio,d)
+            if d.get('strategy') and d['strategy'] not in r.OPTION_TEMPLATES: raise ValueError('Unknown options strategy')
+            if d.get('strategy') in r.OPTION_TEMPLATES:
+                ticket=option_ticket(c,owner,portfolio,d)
+                if not ticket['available']: raise ValueError(ticket['reason'])
+                if d.get('reviewed') is not True: raise ValueError('Confirm chart, liquidity and event review first')
+                if ticket['opening_cash']<number(d.get('min_cash'),-1e9,1e9): raise ValueError('Quotes moved below your minimum net opening cash')
+                if ticket['risk_reserve'] is None:
+                    raise ValueError('Set a paper stress reserve before recording an unbounded-risk position')
+                if ticket['risk_reserve']>ticket['allocation']: raise ValueError('Insufficient paper allocation')
+                snapshot={k:v for k,v in ticket.items() if k not in ('available','allocation')}
+                return s.put(c,owner,'option',dict(**snapshot,portfolio=portfolio,created=s.now(),events=[],status='Open',note=text(d.get('note'))))
 
             if not isinstance(legs,list) or not 1<=len(legs)<=8: raise ValueError('Add 1–8 option legs')
             sym=symbol(d.get('symbol')); result=[]
@@ -443,7 +463,9 @@ class Web(BaseHTTPRequestHandler):
         if route=='lifecycle':
             c.execute('BEGIN IMMEDIATE'); book=s.get(c,owner,'option',text(d.get('id'),40)); event=d.get('event'); prices=0; shares=0; spot=None; replacement=None
             if not book or book.get('portfolio','default')!=portfolio: raise LookupError('Position not found in this portfolio')
-            if event in ('PackageClose','Settle','Dividend','Flatten'): return jade_event(c,owner,book,event,d)
+            if event in ('PackageClose','Settle','Dividend','Flatten'):
+                if not book.get('strategy'): raise ValueError('This action requires a named options position')
+                return option_event(c,owner,book,event,d)
             leg=book['legs'][integer(d.get('leg'),0,len(book['legs'])-1)]
             if leg['status']!='Open': raise ValueError('Leg is no longer open')
             if event in ('Expire','Assign','Exercise'):
@@ -453,16 +475,39 @@ class Web(BaseHTTPRequestHandler):
                 if event=='Expire' and intrinsic>=.01: raise ValueError('ITM expiration: record assignment or exercise instead')
                 if event!='Expire': shares=leg['qty']*100*(1 if leg['right']=='C' else -1); prices=-shares*leg['strike']
             elif event in ('Close','Roll'):
-                prices=number(d.get('premium'),0)*leg['qty']*100
+                quotes=[]
+                if book.get('strategy') in r.OPTION_TEMPLATES:
+                    _,quotes=option_quotes(book['symbol'],[leg],closing=True)
+                    if not quotes: raise ValueError('Closing quote or size unavailable; refresh the contract first')
+                    if d.get('premium') in ('',None): raise ValueError('Enter your closing price limit')
+                    limit=number(d['premium'],0)
+                    if (quotes[0][0]-limit)*leg['qty']<0: raise ValueError('Closing price moved past your limit')
+                prices=(quotes[0][0] if quotes else number(d.get('premium'),0))*leg['qty']*100
                 if event=='Roll':
                     if book.get('strategy')=='jade': raise ValueError('Jade Lizard course workflow closes rather than rolls. Record a new position separately.')
                     new_expiry=iso(d.get('expiry')); new_strike=number(d.get('strike'),.01); new_premium=number(d.get('new_premium'),0)
                     if new_expiry<s.day() or (new_expiry==leg['expiry'] and new_strike==leg['strike']): raise ValueError('Choose a different strike or expiration for the replacement')
+                    if book.get('strategy') in r.OPTION_TEMPLATES:
+                        tentative={**leg,'expiry':new_expiry,'strike':new_strike}
+                        validate_option_roll(book,leg,tentative)
+                        _,replacement_quotes=option_quotes(book['symbol'],[tentative])
+                        if not replacement_quotes: raise ValueError('Replacement quote or size unavailable; retry after live quotes arrive')
+                        if (replacement_quotes[0][0]-new_premium)*leg['qty']>0: raise ValueError('Replacement price moved past your limit')
+                        new_premium=replacement_quotes[0][0]
                     replacement={**leg,'index':len(book['legs']),'expiry':new_expiry,'strike':new_strike,'premium':new_premium,'status':'Open'}; prices-=new_premium*leg['qty']*100
+                    if book.get('strategy') in r.OPTION_TEMPLATES:
+                        replacement.update(quote_quality='Streaming',quote_at=replacement_quotes[0][1])
+                        if book['strategy'] in ('cash-secured','wheel-put','crouching') and new_strike>leg['strike']:
+                            reserve=round(book['risk_reserve']+(new_strike-leg['strike'])*100*abs(leg['qty']),2)
+                            if reserve-book['risk_reserve']>option_allocation(c,owner,portfolio): raise ValueError('Replacement exceeds paper allocation')
+                            book['risk_reserve']=reserve
             else: raise ValueError('Unknown lifecycle event')
+            if (event in ('Close','Exercise') and leg['qty']>0 and book.get('strategy') in r.OPTION_TEMPLATES
+                    and any(x['status']=='Open' and x['right']==leg['right'] and x['qty']<0 for x in book['legs'])):
+                raise ValueError('Close linked short legs or the entire package before removing protection')
             leg['status']=event
             if replacement: book['legs'].append(replacement)
-            book['events'].append(dict(event=event,date=s.now(),leg=leg['index'],cash=round(prices,2),shares=shares,spot=spot,note=text(d.get('note'))))
+            book['events'].append(dict(event=event,date=s.now(),leg=leg['index'],cash=round(prices,2),shares=shares,spot=spot,note=text(d.get('note')),quote_at=quotes[0][1] if event in ('Close','Roll') and quotes else None))
             book['status']='Open' if any(x['status']=='Open' for x in book['legs']) else 'Closed'
             return s.put(c,owner,'option',book,book['id'])
         if route=='admin':
@@ -511,12 +556,97 @@ def open_jade(c,owner,portfolio,d):
     gain=round(qty*match['credit']*100-fees,2); reserve=round(qty*match['max_loss']+fees,2)
     if round(qty*match['upside']*100-fees,2)<0: raise ValueError('Credit minus fees no longer covers the call width')
     if (gain/buying_power)<=.10: raise ValueError('Maximum net profit must exceed 10% of verified buying power for this size')
-    capital=active_portfolio(c,owner,portfolio)['capital']
-    open_equity=sum(t['entry']*t['qty'] for t in s.ledger(c,owner,'trades',portfolio) if t['status']=='Open')
-    used=sum(book.get('risk_reserve',0) for book in s.ledger(c,owner,'option',portfolio) if book['status']=='Open' or sum(e['shares'] for e in book['events']))
-    if reserve>max(0,capital-open_equity-used): raise ValueError('Downside reserve exceeds available paper allocation')
+    if reserve>option_allocation(c,owner,portfolio): raise ValueError('Downside reserve exceeds available paper allocation')
     rows=[dict(index=i,expiry=expiry,right=l['right'],qty=l['qty']*qty,strike=l['strike'],premium=l['premium'],multiplier=100,status='Open',quote_quality=l['quote_quality'],quote_at=l['quote_at'],delta=l['delta']) for i,l in enumerate(match['legs'])]
     return s.put(c,owner,'option',dict(symbol=sym,portfolio=portfolio,strategy='jade',legs=rows,opening_cash=gain,risk_reserve=reserve,buying_power=buying_power,opening_fees=fees,roi=gain/buying_power,breakeven=round(match['breakeven']+fees/(100*qty),4),upside=round(qty*match['upside']*100-fees,2),created=s.now(),note=text(d.get('note')),events=[],status='Open'))
+
+
+
+def option_quotes(symbol,legs,closing=False):
+    groups=defaultdict(set)
+    for leg in legs: groups[leg['expiry']].add((leg['strike'],leg['right']))
+    snaps=[BROKER.chain(symbol,expiry.replace('-',''),tuple(sorted(pairs))) for expiry,pairs in groups.items()]
+    rows={(row['expiry'],row['strike'],row['right']):row for snap in snaps for row in snap.get('rows',[])}
+    quotes=[]; now=time.time()
+    for leg in legs:
+        row=rows.get((leg['expiry'].replace('-',''),leg['strike'],leg['right']),{})
+        side='ask' if (leg['qty']>0)!=closing else 'bid'
+        price=r.executable_quote(row,side,now)
+        if price is None or row.get(side+'_size',0)<abs(leg['qty']): return snaps,[]
+        quotes.append((price,row[side+'_at']))
+    return snaps,quotes
+
+
+def option_allocation(c,owner,portfolio):
+    capital=active_portfolio(c,owner,portfolio)['capital']
+    used=sum(t['entry']*t['qty'] for t in s.ledger(c,owner,'trades',portfolio) if t['status']=='Open')
+    used+=sum(b.get('risk_reserve',0) for b in s.ledger(c,owner,'option',portfolio)
+              if b['status']=='Open' or b.get('stock_shares',0)+sum(e['shares'] for e in b['events']))
+    return round(max(0,capital-used),2)
+
+
+def option_ticket(c,owner,portfolio,d):
+    key=text(d.get('strategy'),40)
+    if key not in r.OPTION_TEMPLATES: raise ValueError('Choose a named options strategy')
+    name,_,roles=r.OPTION_TEMPLATES[key]; sym=symbol(d.get('symbol'))
+    qty=integer(d.get('qty'),1,100); fees=number(d.get('fees') or 0,0,100000)
+    expiries=[iso(d.get('expiry'))]; pairs=d.get('strikes')
+    if any(role[3] for role in roles): expiries.append(iso(d.get('far_expiry')))
+    if expiries[0]<s.day() or (len(expiries)==2 and expiries[1]<=expiries[0]): raise ValueError('Check the near and deferred expiration dates')
+    if not isinstance(pairs,list) or len(pairs)!=len(roles): raise ValueError('Select one strike for each named leg')
+    strikes=[number(x,.01,1e6) for x in pairs]
+    if not r.valid_option_strikes(key,strikes): raise ValueError('Strikes do not match the named strategy’s leg relationships')
+    shares=100*qty if key in r.SHARE_TEMPLATES else 0
+    basis=number(d.get('share_basis'),.01,1e6) if shares else None
+    if shares and d.get('held_shares') is not True: raise ValueError('Confirm the paper lot and its share basis')
+    earnings=None
+    if key.startswith('earnings-'):
+        earnings=iso(d.get('earnings_date'))
+        if not s.day()<=earnings<expiries[0]: raise ValueError('Choose a known earnings date before the option expiry')
+    legs=[dict(index=i,expiry=expiries[g],right=right,qty=qty*ratio,strike=strikes[i],multiplier=100,status='Open',role=role) for i,(role,right,ratio,g) in enumerate(roles)]
+    _,prices=option_quotes(sym,legs)
+    if not prices: return dict(available=False,reason='Waiting for fresh bid/ask and enough quoted size on every selected contract. Check the expiry and strikes.')
+    for leg,(price,stamp) in zip(legs,prices): leg.update(premium=price,quote_at=stamp,quote_quality='Streaming')
+    cash=round(-sum(l['qty']*l['premium']*100 for l in legs)-fees,2)
+    if key in ('bull-call','bear-put','diagonal','hammer','calendar-call','calendar-put','c2d') and cash>=0:
+        raise ValueError('This preset expects a net debit')
+    if key in ('bull-put','bear-call','iron','cash-secured','wheel-put','covered','wheel-call') and cash<=0:
+        raise ValueError('This preset requires a net credit after fees')
+    payoff=r.option_payoff(legs,cash,shares,basis)
+    if payoff and not shares and payoff['best'] is not None and payoff['best']<=0: raise ValueError('No positive expiration payoff at the received prices')
+    if shares: reserve=shares*basis+max(0,-cash)
+    elif key in ('cash-secured','wheel-put'): reserve=100*qty*strikes[0]
+    elif key=='crouching': reserve=100*qty*strikes[0]+max(0,-cash)
+    elif key=='collar': reserve=100*qty*(strikes[2]-strikes[1])+max(0,-cash)
+    elif payoff is None: reserve=max(0,-cash)
+    else: reserve=number(d.get('stress_reserve'),1,1e8) if payoff['worst'] is None else max(0,-payoff['worst'])
+    return dict(available=True,strategy=key,name=name,symbol=sym,legs=legs,opening_cash=cash,opening_fees=fees,
+                stock_shares=shares,share_basis=basis,earnings_date=earnings,payoff=payoff,
+                risk_reserve=round(reserve,2) if reserve is not None else None,allocation=option_allocation(c,owner,portfolio))
+
+
+def validate_option_roll(book,leg,new):
+    key=book['strategy']; legs=[l for l in book['legs'] if l['status']=='Open' and l is not leg]
+    if leg['qty']>0: raise ValueError('Only the short income leg can roll in this workflow')
+    if key in ('cash-secured','wheel-put'): return
+    if key in ('covered','wheel-call') and book.get('stock_shares',0)+sum(e['shares'] for e in book['events'])>=100*abs(leg['qty']): return
+    if key=='crouching' and leg['right']=='P':
+        long_call=next((l for l in legs if l['right']=='C' and l['qty']>0),None)
+        if long_call and new['expiry']<long_call['expiry'] and new['strike']<long_call['strike']: return
+    if key in ('diagonal','hammer','c2d','calendar-call','calendar-put','collar'):
+        hedge=next((l for l in legs if l['qty']>0 and l['right']==leg['right']),None)
+        if hedge and new['expiry']<hedge['expiry'] and (new['strike']>=hedge['strike'] if leg['right']=='C' else new['strike']==hedge['strike']): return
+    raise ValueError('Replacement would leave the named structure unprotected. Close and reopen the complete package instead.')
+
+
+def option_mark(book):
+    if book.get('strategy')=='jade': return jade_mark(book)
+    legs=[l for l in book['legs'] if l['status']=='Open']
+    if not legs: return dict(available=False,reason='No open legs')
+    _,quotes=option_quotes(book['symbol'],legs,closing=True)
+    if not quotes: return dict(available=False,reason='Waiting for fresh closing quotes and size on all open contracts')
+    cash=round(sum(l['qty']*100*q[0] for l,q in zip(legs,quotes)),2)
+    return dict(available=True,quotes=quotes,close_cash=cash,pnl=round(book['opening_cash']+cash+sum(e['cash'] for e in book['events']),2) if not book.get('stock_shares') and not any(e['shares'] for e in book['events']) else None)
 
 
 def jade_mark(book):
@@ -532,20 +662,21 @@ def jade_mark(book):
     return dict(available=True,quotes=prices,close_cash=cash,pnl=pnl if original else None,capture=pnl/book['opening_cash'] if original else None,spot=spot,short_put_breached=bool(spot and spot<book['legs'][0]['strike']),above_long_call=bool(spot and spot>book['legs'][2]['strike']))
 
 
-def jade_event(c,owner,book,event,d):
-    if book.get('strategy')!='jade': raise ValueError('This event requires a Jade Lizard position')
+def option_event(c,owner,book,event,d):
     legs=[l for l in book['legs'] if l['status']=='Open']; note=text(d.get('note')); when=s.now()
     fees=number(d.get('fees') or 0,0,100000)
     if event=='PackageClose':
-        mark=jade_mark(book)
+        mark=option_mark(book)
         if not mark['available']: raise ValueError(mark['reason'])
-        if mark['close_cash'] < -number(d.get('max_debit'),0): raise ValueError('Package now costs more than your maximum paper debit')
+        if mark['close_cash'] < -number(d.get('max_debit'),-1e9,1e9): raise ValueError('Package now costs more than your maximum paper debit')
         for leg,(price,stamp) in zip(legs,mark['quotes']):
             leg['status']='Close'
             book['events'].append(dict(event='Package close',date=when,leg=leg['index'],cash=round(leg['qty']*100*price,2),shares=0,quote_at=stamp,note=note))
         if fees: book['events'].append(dict(event='Fees',date=when,leg=None,cash=-fees,shares=0,note=note))
     elif event=='Settle':
-        if not legs or any(leg['expiry']>s.day() for leg in legs): raise ValueError('Settlement is only available on or after expiration')
+        if not legs: raise ValueError('No open options to settle')
+        expiry=min(l['expiry'] for l in legs); legs=[l for l in legs if l['expiry']==expiry]
+        if expiry>s.day(): raise ValueError('Settlement is only available on or after expiration')
         spot=number(d.get('spot'),.000001)
         if not note: raise ValueError('Record the actual settlement source and any exercise/assignment exceptions in notes')
         for leg in legs:
@@ -554,17 +685,17 @@ def jade_event(c,owner,book,event,d):
             shares=leg['qty']*100*direction if itm else 0
             action=('Exercise' if leg['qty']>0 else 'Assign') if itm else 'Expire'
             leg['status']=action
-            book['events'].append(dict(event=action,date=when,leg=leg['index'],cash=round(-shares*leg['strike'],2),shares=shares,spot=spot,note=note))
+            book['events'].append(dict(event=action,date=when,leg=leg['index'],cash=round(-shares*leg['strike'],2),shares=shares,spot=spot,effective=expiry,note=note))
         if fees: book['events'].append(dict(event='Fees',date=when,leg=None,cash=-fees,shares=0,note=note))
     elif event=='Dividend':
         ex=iso(d.get('ex_date')); amount=number(d.get('amount'),.000001); today=s.day()
         if ex>today or not note: raise ValueError('Enter a past or current ex-date and source')
         if any(e.get('ex_date')==ex for e in book['events']): raise ValueError('Dividend already recorded for this date')
-        shares=sum(e['shares'] for e in book['events'] if e['date'][:10]<ex)
+        shares=(book.get('stock_shares',0) if book['created'][:10]<ex else 0)+sum(e['shares'] for e in book['events'] if e.get('effective',e['date'][:10])<ex)
         if not shares: raise ValueError('No delivered share position before the ex-date in this ledger')
         book['events'].append(dict(event='Dividend',date=when,leg=None,cash=round(shares*amount,2),shares=0,ex_date=ex,note=note))
     else:
-        shares=sum(e['shares'] for e in book['events'])
+        shares=book.get('stock_shares',0)+sum(e['shares'] for e in book['events'])
         if not shares or legs: raise ValueError('Close or settle the options before flattening delivered shares')
         spot=number(d.get('spot'),.000001)
         if not note: raise ValueError('Record the actual share price source used for the paper flatten')
