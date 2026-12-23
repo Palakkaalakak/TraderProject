@@ -19,6 +19,7 @@ from urllib.parse import urlsplit, parse_qs
 import research as r
 import scanning
 import guides
+import fundamentals
 import storage as s
 from broker import MarketGateway
 import github_workspace as gh
@@ -279,6 +280,13 @@ class Web(BaseHTTPRequestHandler):
                     portfolio=active_portfolio(c,owner,d.get('portfolio'))['id']
                 elif post:
                     raise ValueError('Create a paper portfolio first')
+        if route=='fundamentals':
+            sym=symbol(d.get('symbol')); snapshot=fundamentals.get(c,owner,sym)
+            if post:
+                if not self.local_setup(): raise PermissionError('Open TraderLab locally to launch the IBKR sign-in browser.')
+                if snapshot['stale'] or d.get('force') is True:
+                    return {**snapshot,'job':fundamentals.start(owner,sym,BROKER)}
+            return {**snapshot,'job':fundamentals.status(owner,sym)}
         if not post:
             if route=='dashboard': return dashboard(c,owner,portfolio)
             if route=='portfolios': return portfolios(c,owner)

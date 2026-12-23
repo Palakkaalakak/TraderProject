@@ -87,7 +87,7 @@ def cipher(key):
 
 def snapshot(c):
     accounts=[dict(x) for x in c.execute('SELECT * FROM accounts ORDER BY name')]
-    records=[dict(x) for x in c.execute("SELECT r.* FROM records r JOIN accounts a ON a.name=r.owner WHERE r.kind!='history' OR json_extract(r.body,'$.source')!='IBKR daily history' ORDER BY r.rowid")]
+    records=[dict(x) for x in c.execute("SELECT r.* FROM records r JOIN accounts a ON a.name=r.owner WHERE r.kind NOT IN ('fundamentals','fundamentals_contract') AND (r.kind!='history' OR json_extract(r.body,'$.source')!='IBKR daily history') ORDER BY r.rowid")]
     return {'version':1,'accounts':accounts,'records':records,'settings':[dict(x) for x in c.execute('SELECT * FROM settings ORDER BY key')]}
 
 

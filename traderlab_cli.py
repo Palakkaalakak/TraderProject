@@ -19,7 +19,7 @@ READS = {
     'scanner_workspace': (), 'scan_job': ('id',), 'scan_runs': (),
     'watchlist': (), 'scan_watchlists': (), 'portfolios': (), 'portfolio': ('portfolio',),
     'trades': ('portfolio',), 'review': ('portfolio', 'follow'), 'experiments': ('portfolio',),
-    'health': (), 'option': ('portfolio',), 'option_templates': (),
+    'health': (), 'fundamentals': ('symbol',), 'option': ('portfolio',), 'option_templates': (),
     'chain': ('symbol', 'expiry'), 'jade_scan': ('symbol', 'expiry'),
     'option_mark': ('portfolio', 'id'),
 }
@@ -101,6 +101,9 @@ def main(argv=None):
     scan.add_argument('--output', choices=('entries', 'matched', 'eligible'), default='entries')
     scan.add_argument('--fetch', action='store_true', help='Allow read-only IBKR history downloads')
     scan.add_argument('--quality', action='store_true', help='Apply the app’s execution-quality filter')
+    fund = commands.add_parser('fundamentals', help='Refresh missing IBKR fundamentals in a local sign-in browser')
+    fund.add_argument('symbol')
+    fund.add_argument('--force', action='store_true')
     watch = commands.add_parser('wait', help='Poll an existing scan; timeout does not cancel the scan')
     watch.add_argument('id')
     watch.add_argument('--seconds', type=int, default=60)
@@ -120,6 +123,8 @@ def main(argv=None):
                     parser.error(f'Invalid parameter for {args.route}: {key}')
                 params[key] = value
             result, _ = client.request(args.route, params)
+        elif args.command == 'fundamentals':
+            result, _ = client.request('fundamentals',data={'symbol':args.symbol,'force':args.force})
         elif args.command == 'scan':
             data = {key: getattr(args, key) for key in ('strategy', 'universe', 'symbols', 'date', 'grade', 'output', 'fetch', 'quality') if getattr(args, key) is not None}
             result, _ = client.request('scan', data=data)

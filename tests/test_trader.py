@@ -13,6 +13,7 @@ from urllib.request import HTTPCookieProcessor, Request, build_opener
 from unittest.mock import patch
 
 import app
+import fundamentals as fund
 import traderlab_cli as cli
 import broker
 import scanning
@@ -119,6 +120,12 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(four['max_notional'],40000)
         self.assertAlmostEqual(two['mean'],200-10000*.1*10/252,places=2)
 
+    def test_ibkr_fundamentals_estimate_units(self):
+        rows=[{'conid':123,'field_name':'LONG_TERM_GROWTH','display_value':'9.25%'},
+              {'conid':'123','field_name':'BETA','display_value':'1.2'},
+              {'conid':999,'field_name':'BETA','display_value':'5'}]
+        self.assertEqual(fund.estimates(rows,123),{'eps_growth_5y':.0925,'beta':1.2})
+
     def test_history_rejects_duplicate_or_invalid_range(self):
         bar=dict(date='2026-01-02',open=100,high=101,low=99,close=100,volume=5)
         with self.assertRaises(ValueError): app.candles([bar,bar])
@@ -181,6 +188,10 @@ class ApiTests(unittest.TestCase):
         cls.thread=threading.Thread(target=cls.server.serve_forever,daemon=True); cls.thread.start()
         cls.base='http://127.0.0.1:'+str(cls.server.server_port)
 
+    def setUp(self):
+        # Each case has its own authentication-attempt budget.
+        app.ATTEMPTS.clear()
+
     @classmethod
     def tearDownClass(cls):
         cls.server.shutdown(); cls.server.server_close(); cls.thread.join(); cls.env.stop(); cls.patch.stop(); cls.tmp.cleanup()
@@ -205,6 +216,30 @@ class ApiTests(unittest.TestCase):
             self.assertNotEqual(result['state'],'error',result.get('message'))
             time.sleep(.02)
         self.fail('Scan did not complete')
+
+    def test_fundamentals_browser_job_cache_and_account_scope(self):
+        client,other=self.client(),self.client()
+        self.call(client,'fundamentals?symbol=MSFT',code=401)
+        self.call(client,'signup',{'name':'fund-owner','password':'fund-test-password'})
+        self.call(other,'signup',{'name':'fund-other','password':'fund-test-password'})
+        with patch.object(app.Web,'local_setup',return_value=False):
+            self.call(client,'fundamentals',{'symbol':'MSFT'},403)
+        with patch.object(app.BROKER,'fundamentals_conid',return_value=272093) as resolve, patch.object(fund,'browser_fetch',return_value={'estimates':{'beta':1.2},'statements':{}}) as fetch:
+            self.assertIsNone(self.call(client,'fundamentals?symbol=MSFT')['record'])
+            fetch.assert_not_called()
+            self.assertEqual(self.call(client,'fundamentals',{'symbol':'MSFT'})['job']['state'],'running')
+            for _ in range(100):
+                result=self.call(client,'fundamentals?symbol=MSFT')
+                if result['job'].get('state')=='done': break
+                time.sleep(.01)
+            self.assertFalse(result['stale'])
+            self.assertEqual(result['record']['estimates']['beta'],1.2)
+            self.call(client,'fundamentals',{'symbol':'MSFT'})
+            fetch.assert_called_once()
+            resolve.assert_called_once_with('MSFT')
+            self.assertIsNone(self.call(other,'fundamentals?symbol=MSFT')['record'])
+            with s.db() as db:
+                self.assertFalse(any(row['kind'].startswith('fundamentals') for row in gh.snapshot(db)['records']))
 
     def test_cli_signin_read_scan_and_logout(self):
         self.call(self.client(),'signup',{'name':'cli-user','password':'cli-test-password'})

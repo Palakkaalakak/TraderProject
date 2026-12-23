@@ -122,6 +122,18 @@ class MarketGateway:
             self.contracts[symbol]=result[0]
         return self.contracts[symbol]
 
+    def fundamentals_conid(self,symbol):
+        if not self.connected: raise ValueError('Connect IB Gateway or TWS once to resolve this ticker before the browser sign-in.')
+        cached=self.contracts.get(symbol)
+        if cached and cached.conId>0: return cached.conId
+        future=asyncio.run_coroutine_threadsafe(self._stock(symbol),self.loop)
+        try:
+            cid=future.result(10).conId
+            if cid>0: return cid
+        except Exception:
+            future.cancel()
+        raise ValueError('IBKR could not resolve a standard stock contract for '+symbol)
+
     def _stream(self,contract,generic=''):
         key=contract.conId
         if key not in self.streams:
