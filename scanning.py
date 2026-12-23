@@ -1,7 +1,7 @@
 """Bounded background scanner. Every report records attempted and missing coverage."""
 from collections import defaultdict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import secrets
 import threading
@@ -39,10 +39,29 @@ def last_session(asof,now=None):
     return target
 
 
+def history_request(bars,target,required):
+    prior=[b for b in bars if b['date']<=target.isoformat()]
+    if len(prior)>=required:
+        gap=(target-date.fromisoformat(prior[-1]['date'])).days
+        if gap<=55: return f'{max(5,gap+3)} D', True
+    # ~20.5 regular sessions/month, allowing for holidays and short months.
+    months=max(1,(required*2+43)//41)
+    return (f'{months} M' if months<24 else '2 Y'), False
+
+
 def duration_for(bars,target,required):
-    if not bars or len(bars)<required: return '2 Y'
-    gap=(target-date.fromisoformat(bars[-1]['date'])).days
-    return f'{max(5,gap+3)} D' if gap<=55 else '2 Y'
+    return history_request(bars,target,required)[0]
+
+
+def save_watchlist(c,owner,report,name,source):
+    if source not in ('eligible','matched'): raise ValueError('Select matched or eligible symbols')
+    if source=='matched' and report.get('output')=='eligible': raise ValueError('Formation rules were not evaluated in this report')
+    grouped=report.get(source) or {}
+    symbols=sorted({x['symbol'] for rows in grouped.values() for x in rows})
+    if source=='matched' and not grouped and report.get('signal_ids'):
+        symbols=sorted({row['symbol'] for id in report['signal_ids'] if (row:=s.get(c,owner,'signals',id))})
+    if not symbols: raise ValueError('No symbols to save from these results')
+    return s.put(c,owner,'scan_watchlists',dict(name=name,source=source,symbols=symbols,scan_id=report['id'],strategy=report['strategy'],grade=report.get('grade'),as_of=report['as_of'],partial=any(report.get(k) for k in ('missing','unfinished','older','insufficient_profiles','missing_context')) or bool(report.get('quality_unavailable')),created=s.now()))
 
 
 def merge_bars(old,new):
@@ -50,7 +69,7 @@ def merge_bars(old,new):
     return [rows[k] for k in sorted(rows)]
 
 
-def paced_history(broker,key,duration,deadline):
+def paced_history(broker,key,duration,deadline,end):
     global NEXT_REQUEST
     with PACE_LOCK:
         now=time.monotonic(); slot=max(now,NEXT_REQUEST)
@@ -59,7 +78,7 @@ def paced_history(broker,key,duration,deadline):
     if slot>now: time.sleep(slot-now)
     remaining=deadline-time.monotonic()
     if remaining<=0 or not broker.connected: return None
-    return broker.history(key,duration=duration,timeout=min(9,remaining))
+    return broker.history(key,duration=duration,timeout=min(9,remaining),end=end)
 
 
 
@@ -94,6 +113,11 @@ def run(owner,request,id,update,broker,validate,signal,deadline):
     started=time.monotonic(); cutoff=deadline-SAVE_RESERVE
     kind=request['universe']; strat=request['strategy']; asof=request['date']
     profiles=[strat] if strat else list(r.MIN_BARS)
+    grade=request.get('grade',1); output=request.get('output','entries'); eligible_only=output=='eligible'
+    cap_variant=request.get('cap_variant','tos'); quality=request.get('quality',False)
+    active_grade=lambda k:min(grade,len(r.GRADE_RULES[k]))
+    required=lambda k:r.required_bars(k,active_grade(k),eligible_only)
+    planned=lambda k:max(20 if quality else 1,r.history_bars(k,active_grade(k),eligible_only))
     modes={k:('us' if k in r.SCREEN_FILTERS else 'sp500') if kind=='auto' else kind for k in profiles}
     stale_universe=[]; membership={}; labels={}
     with s.db() as c:
@@ -102,19 +126,38 @@ def run(owner,request,id,update,broker,validate,signal,deadline):
                 members,label,stale=universes.members(mode)
                 if stale: stale_universe.append(mode)
             elif mode=='watchlist': members=[t['symbol'] for t in s.records(c,owner,'watchlist')]; label='My watchlist'
+            elif mode.startswith('saved:'):
+                item=s.get(c,owner,'scan_watchlists',mode[6:])
+                if not item: raise ValueError('Saved watchlist not found')
+                members=item['symbols']; label=item['name']
             elif mode=='imported': members=[row[0] for row in c.execute("SELECT id FROM records WHERE owner=? AND kind='history' AND json_extract(body,'$.source')='Imported CSV'",(owner,))]; label='Imported OHLCV'
             else: members=request['symbols']; label='Custom tickers'
             membership[mode]=set(members); labels[mode]=label
         refs={row[0] for row in c.execute("SELECT id FROM records WHERE owner=? AND kind='history'",(owner,))}
-        spy=s.get(c,owner,'history','SPY')
+        index_history=s.get(c,owner,'history','SPX')
+        etf_history=s.get(c,owner,'history','SPY')
     target=last_session(asof)
     latest=last_session(datetime.now(EXCHANGE).date().isoformat())
-    market=r.regime([b for b in spy['bars'] if b['date']<=target.isoformat()]) if spy else 'Unknown'
+    end=None
+    if target<latest or target<datetime.now(EXCHANGE).date():
+        midnight=datetime.fromisoformat((target+timedelta(days=1)).isoformat()).replace(tzinfo=EXCHANGE or timezone.utc)
+        end=midnight.astimezone(timezone.utc).strftime('%Y%m%d-%H:%M:%S')
+    spx=[b for b in (index_history or {}).get('bars',[]) if b['date']<=target.isoformat()]
+    spy=[b for b in (etf_history or {}).get('bars',[]) if b['date']<=target.isoformat()]
+    benchmark=spx if len(spx)>=34 and spx[-1]['date']==target.isoformat() else spy
+    if (not eligible_only and grade>=3 and {'cap','smr','bmr'}.intersection(profiles)
+            and (len(benchmark)<34 or benchmark[-1]['date']!=target.isoformat()) and request['fetch'] and broker.connected):
+        try:
+            result=HISTORY.submit(paced_history,broker,'SPY','5 M',cutoff,end).result(timeout=min(10,max(.01,cutoff-time.monotonic())))
+            if result: benchmark=merge_bars(spy,validate(result))
+        except (ValueError,TimeoutError): pass
+    market=r.regime([b for b in benchmark if b['date']<=target.isoformat()])
     member_keys=set().union(*membership.values()); index=membership.get('sp500',set())
     # Warm the index first when scanning several universes, then continue through
     # the cold universe; already-completed history survives for the next run.
     keys=sorted(member_keys,key=lambda k:(k not in index,k))
     matches=[]; eligible=defaultdict(list); missing=[]; older=[]; checked=0; fetch_fail=0
+    insufficient=defaultdict(int); context=defaultdict(int); matched=defaultdict(list); quality_rejected=[]; quality_unavailable=[]
     done=0; fetched=0; cached=0; refresh=0; pending={}; candidates=[]; updates={}
     def progress(message):
         update(total=len(keys),done=done,checked=checked,match_count=len(matches),fetched=fetched,cached=cached,
@@ -123,17 +166,32 @@ def run(owner,request,id,update,broker,validate,signal,deadline):
         nonlocal checked,done
         bars=[b for b in bars if b['date']<=target.isoformat()]
         done+=1
-        if bars and (target-date.fromisoformat(bars[-1]['date'])).days>5:
+        if bars and bars[-1]['date']!=target.isoformat():
             older.append(key); return
-        affordable={k:r.eligibility(k,bars) for k in applicable}
-        if not any(sides is not None for sides in affordable.values()): missing.append(key); return
+        affordable={}
+        metrics=r.liquidity(bars) if quality else None
+        for k in applicable:
+            if len(bars)<required(k):
+                insufficient[k]+=1; continue
+            rules=r.SCREEN_FILTERS.get(k,{})
+            if k=='cap' and cap_variant=='tos' and not eligible_only: rules={}
+            sides={d for d,(w,v,f) in rules.items() if sum(b['volume'] for b in bars[-w:])/w>v and bars[-1]['close']>f} if rules else {'Long'}
+            affordable[k]=sides
+        if not affordable: missing.append(key); return
+        if quality and metrics is None: quality_unavailable.append(key); return
         checked+=1
+        if quality and not r.execution_quality(metrics): quality_rejected.append(key); return
         for k,sides in affordable.items():
             if sides: eligible[k].append(dict(symbol=key,sides=sorted(sides)))
-        if any(affordable.values()):
-            for k,d,rule in r.scans(bars):
-                if d in (affordable.get(k) or ()):
-                    matches.append((key,k,d,bars[-1]['date'],bars[-1]['close'],rule,source,market))
+        if eligible_only: return
+        for k,d,rule,evidence in r.grade_matches(bars,[k for k,sides in affordable.items() if sides],grade,benchmark,cap_variant):
+            if d not in affordable[k]: continue
+            if any(e['passed'] is None for e in evidence): context[k]+=1
+            if not all(e['passed'] for e in evidence): continue
+            scan=dict(grade=active_grade(k),evidence=evidence,ruleset=r.RULESET,variant=cap_variant if k=='cap' else 'daily',quality=metrics)
+            matched[k].append(dict(symbol=key,side=d,date=bars[-1]['date'],scan=scan,rule=rule))
+            if output=='entries':
+                matches.append((key,k,d,bars[-1]['date'],bars[-1]['close'],rule,source,market,scan))
     def flush():
         if not updates: return
         with s.db() as c:
@@ -154,7 +212,10 @@ def run(owner,request,id,update,broker,validate,signal,deadline):
         bars=item['bars'] if item else []; source=item['source'] if item else 'No history'
         pull=not bars
         if bars and source=='IBKR daily history':
-            pull=(bars[-1]['date']<target.isoformat() or len(bars)<max(r.MIN_BARS[k] for k in applicable)) and item.get('checked_session','')<target.isoformat()
+            prior=[b for b in bars if b['date']<=target.isoformat()]
+            need=max(planned(k) for k in applicable)
+            attempted=item.get('scan_attempts',{}).get(target.isoformat(),0)
+            pull=(not prior or prior[-1]['date']<target.isoformat() or len(prior)<need) and attempted<need
         if request['fetch'] and broker.connected and pull:
             candidates.append((key,item,applicable))
         else:
@@ -171,25 +232,28 @@ def run(owner,request,id,update,broker,validate,signal,deadline):
         while submitted<len(candidates) and len(pending)<HISTORY_WORKERS and time.monotonic()<cutoff and broker.connected:
             key,item,applicable=candidates[submitted]; submitted+=1
             old=item['bars'] if item else []
-            duration=duration_for(old,target,max(r.MIN_BARS[k] for k in applicable))
-            task=HISTORY.submit(paced_history,broker,key,duration,cutoff)
-            pending[task]=(key,old,applicable,duration)
+            need=max(planned(k) for k in applicable)
+            duration,incremental=history_request(old,target,need)
+            task=HISTORY.submit(paced_history,broker,key,duration,cutoff,end)
+            pending[task]=(key,item,applicable,incremental,need)
         completed,_=wait(pending,timeout=min(.4,max(0,cutoff-time.monotonic())),return_when=FIRST_COMPLETED)
         for task in completed:
-            key,old,applicable,duration=pending.pop(task)
+            key,item,applicable,incremental,need=pending.pop(task)
+            old=item['bars'] if item else []
             if time.monotonic()>=cutoff:
                 unfinished.append(key); continue
             try:
                 result=task.result()
                 if result is None:
                     unfinished.append(key); continue
-                received=[b for b in validate(result) if b['date']<=latest.isoformat()]
+                received=[b for b in validate(result) if b['date']<=target.isoformat()]
             except ValueError:
                 received=[]
             if received:
                 bars=merge_bars(old,received)
-                updates[key]=dict(bars=bars,source='IBKR daily history',updated=s.now(),checked_session=target.isoformat())
-                fetched+=1; refresh+=duration!='2 Y'
+                attempts={**(item or {}).get('scan_attempts',{}),target.isoformat():need}
+                updates[key]=dict(bars=bars,source='IBKR daily history',updated=s.now(),scan_attempts=dict(list(attempts.items())[-30:]))
+                fetched+=1; refresh+=incremental
                 evaluate(key,bars,'IBKR daily history',applicable)
             else:
                 fetch_fail+=1
@@ -207,5 +271,8 @@ def run(owner,request,id,update,broker,validate,signal,deadline):
     with s.db() as c:
         c.execute('BEGIN IMMEDIATE')
         signals=[signal(c,owner,*row) for row in matches]
-        report=s.put(c,owner,'scan_runs',dict(as_of=asof,universe=kind,sources=labels,stale_universes=stale_universe,strategy=strat or 'all',requested=len(keys),checked=checked,matches=len(signals),missing=missing,older=older,broker_failures=fetch_fail,eligible={k:sorted(eligible[k],key=lambda x:x['symbol']) for k in profiles},signal_ids=[t['id'] for t in signals],created=s.now(),time_limit=limited,unfinished=sorted(unfinished),fetched=fetched,cached=cached,incremental=refresh,elapsed_seconds=round(time.monotonic()-started,1)),id)
+        report=s.put(c,owner,'scan_runs',dict(as_of=asof,universe=kind,sources=labels,stale_universes=stale_universe,strategy=strat or 'all',requested=len(keys),checked=checked,matches=sum(map(len,matched.values())),matched=dict(matched),grade=grade,grades={k:active_grade(k) for k in profiles},output=output,cap_variant=cap_variant,ruleset=r.RULESET,history_bars={k:planned(k) for k in profiles},quality_policy=quality,quality_rejected=len(quality_rejected),quality_unavailable=len(quality_unavailable),insufficient_profiles=dict(insufficient),missing_context=dict(context),missing=missing,older=older,broker_failures=fetch_fail,eligible={k:sorted(eligible[k],key=lambda x:x['symbol']) for k in profiles},signal_ids=[t['id'] for t in signals],created=s.now(),time_limit=limited,unfinished=sorted(unfinished),fetched=fetched,cached=cached,incremental=refresh,elapsed_seconds=round(time.monotonic()-started,1)),id)
+        if output!='entries' and (eligible if eligible_only else matched):
+            saved=save_watchlist(c,owner,report,request.get('watchlist_name') or f"{strat or 'All strategies'} · {asof}",'eligible' if eligible_only else 'matched')
+            report=s.put(c,owner,'scan_runs',{**report,'watchlist_id':saved['id']},id)
     update(state='done',report=report,message='Time limit reached; partial results saved.' if limited else 'Scan complete.')

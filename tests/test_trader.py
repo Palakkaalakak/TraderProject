@@ -75,6 +75,22 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(asyncio.CancelledError): await task
 
 
+def cap_fixture():
+    bars=[dict(date=(date(2025,1,1)+timedelta(days=i)).isoformat(),open=40,high=41,low=39,close=40,volume=200000) for i in range(285)]
+    for i,level in enumerate((39,36,33,29,22),start=len(bars)-6):
+        bars[i].update(high=level,open=level-.3,close=level-2.8,low=level-3)
+    bars[-1].update(open=20,low=19.8,close=22.5,high=23)
+    benchmark=[dict(b,close=100+i,low=99+i,high=101+i,open=100+i) for i,b in enumerate(bars)]
+    return bars,benchmark
+
+
+def jade_fixture(stamp,when=None):
+    expiry=((when or date.fromisoformat(s.day()))+timedelta(days=35)).strftime('%Y%m%d')
+    def quote(right,strike,bid,ask,delta):
+        return dict(expiry=expiry,right=right,strike=strike,bid=bid,ask=ask,delta=delta,bid_size=3,ask_size=3,quality='Streaming',bid_at=stamp,ask_at=stamp)
+    return dict(expiry=expiry,spot=100,spot_at=stamp,spot_streaming=True,rows=[quote('P',95,1.20,1.25,-.23),quote('C',101,2.1,2.2,.45),quote('C',103,1,1.15,.33)])
+
+
 class ResearchTests(unittest.TestCase):
     def test_ambiguous_candle_stops_first_and_respects_gap(self):
         b={'open':92,'high':125,'low':91,'close':120}
@@ -106,6 +122,49 @@ class ResearchTests(unittest.TestCase):
         bar=dict(date='2026-01-02',open=100,high=101,low=99,close=100,volume=5)
         with self.assertRaises(ValueError): app.candles([bar,bar])
         with self.assertRaises(ValueError): app.candles([{**bar,'low':100.5}])
+
+    def test_cap_grade_rules_reject_equal_low_and_old_collapse(self):
+        bars,benchmark=cap_fixture()
+        def eligible(grade, variant='tos', index=benchmark):
+            return [e for _,_,_,e in r.grade_matches(bars,['cap'],grade,index,variant) if all(x['passed'] for x in e)]
+        self.assertTrue(eligible(4)); self.assertTrue(eligible(4,'tc2000'))
+        self.assertFalse(eligible(3,index=[]))
+        bars[-1]['low']=bars[-2]['low']
+        self.assertTrue(eligible(1)); self.assertTrue(eligible(1,'tc2000')); self.assertFalse(eligible(2))
+        bars[-1]['low']=19.8
+        bars[-95]['low']=17.5  # old, lower collapse not at TOS's fixed 120-bar offset
+        self.assertTrue(eligible(2)); self.assertFalse(eligible(3))
+        evidence=list(r.grade_matches(bars,['cap'],3,benchmark,'tos'))[0][-1]
+        self.assertFalse(next(x['passed'] for x in evidence if '130' in x['rule']))
+
+    def test_cap_indicator_alignment_and_liquidity_spike(self):
+        bars,_=cap_fixture()
+        for b in bars[-20:]: b['volume']=1000
+        bars[-11]['volume']=15000000
+        self.assertIn('Long',r.eligibility('cap',bars))
+        self.assertFalse(r.execution_quality(r.liquidity(bars)))
+        series={a['label']:a['values'] for a in r.chart_indicators('cap',bars)}
+        self.assertIsNone(series['Williams %R (260)'][258]); self.assertLess(series['Williams %R (260)'][-2],-80)
+        pre={a['label']:a['values'] for a in r.chart_indicators('cap',bars[:-1])}
+        self.assertEqual(series['Williams %R (260)'][:-1],pre['Williams %R (260)'])
+
+    def test_graded_history_plan(self):
+        self.assertEqual(set(r.GRADE_RULES),set(r.MIN_BARS))
+        self.assertLess(r.history_bars('fs'),r.history_bars('cap'))
+        self.assertEqual(r.history_bars('cap',1,True),60)
+        self.assertEqual(r.history_bars('bmr',2),131)
+        self.assertFalse(scanning.history_request([{'date':'2027-02-01'}],date(2026,6,2),1)[1])
+
+    def test_jade_discovery_requires_sided_fresh_quotes_and_delta(self):
+        stamp=time.time(); chain=jade_fixture(stamp)
+        rows=r.jade_candidates(chain,s.day(),stamp)
+        self.assertEqual(len(rows),1)
+        self.assertEqual((rows[0]['credit'],rows[0]['width'],rows[0]['upside'],rows[0]['max_qty']),(2.15,2,.15,3))
+        self.assertFalse(r.jade_candidates(chain,s.day(),stamp+26))
+        chain['rows'][0]['bid_at']=stamp-26
+        self.assertFalse(r.jade_candidates(chain,s.day(),stamp))
+        chain['rows'][0]['bid_at']=stamp; chain['rows'][0]['delta']=-.26
+        self.assertFalse(r.jade_candidates(chain,s.day(),stamp))
 
 
 class ApiTests(unittest.TestCase):
@@ -236,6 +295,53 @@ class ApiTests(unittest.TestCase):
         for strategy in self.call(c,'strategies'):
             self.assertGreaterEqual(len(self.call(c,'strategy_guide?key='+strategy['key'])['sections']),3)
 
+    def test_watchlist_modes_and_signal_grade_upgrade(self):
+        c=self.client(); self.call(c,'signup',{'name':'gradewatch','password':'grade-watchlist-password'})
+        bars,benchmark=cap_fixture(); day=bars[-1]['date']
+        if date.fromisoformat(day).weekday()>=5:
+            shift=date.fromisoformat(day).weekday()-4
+            for bar in bars+benchmark: bar['date']=(date.fromisoformat(bar['date'])-timedelta(days=shift)).isoformat()
+            day=bars[-1]['date']
+        with s.db() as db:
+            for symbol,candles in [('WASH',bars),('SPX',benchmark)]:
+                s.put(db,'gradewatch','history',dict(bars=candles,source='Imported CSV'),symbol)
+        opts=dict(strategy='cap',universe='custom',symbols='WASH',date=day)
+        eligibility=self.wait_scan(c,self.call(c,'scan',{**opts,'output':'eligible','watchlist_name':'Candidates later'}))
+        self.assertEqual(eligibility['matches'],0); self.assertTrue(eligibility['watchlist_id'])
+        report=self.wait_scan(c,self.call(c,'scan',{**opts,'output':'matched','grade':4}))
+        self.assertEqual(report['matches'],1); self.assertEqual(self.call(c,'signals'),[])
+        copied=self.call(c,'scan_watchlists',{'scan_id':report['id'],'source':'matched','name':'Review later'})
+        self.assertEqual(copied['symbols'],['WASH'])
+        self.wait_scan(c,self.call(c,'scan',{**opts,'universe':'saved:'+copied['id']}))
+        sig=self.call(c,'signals')[0]; self.assertEqual(sig['scan']['grade'],1)
+        self.call(c,'signal',{'id':sig['id'],'note':'Keep this review','status':'Verified'})
+        self.wait_scan(c,self.call(c,'scan',{**opts,'grade':4}))
+        sig=self.call(c,'signals')[0]; self.assertEqual((sig['scan']['grade'],sig['status'],sig['note']),(4,'Verified','Keep this review'))
+        chart=self.call(c,'history?symbol=WASH&strategy=cap')
+        self.assertEqual(len(chart['indicators'][0]['values']),len(bars))
+        other=self.client(); self.call(other,'signup',{'name':'unrelated','password':'other-grade-password'})
+        self.call(other,'scan',{**opts,'universe':'saved:'+copied['id']},400)
+
+    def test_jade_paper_ticket_reprices_and_closes_atomically(self):
+        c=self.client(); self.call(c,'signup',{'name':'jadepaper','password':'jade-test-account'})
+        portfolio=self.call(c,'portfolio',{'name':'Paper','capital':30000})['id']
+        other=self.call(c,'portfolio',{'name':'Other','capital':10000})['id']
+        chain=jade_fixture(time.time()); expiry=date.fromisoformat(f"{chain['expiry'][:4]}-{chain['expiry'][4:6]}-{chain['expiry'][6:]}").isoformat()
+        d=dict(strategy='jade',symbol='SPY',portfolio=portfolio,expiry=expiry,qty=1,put=95,short_call=101,long_call=103,credit_floor=2.15,buying_power=1500,fees=1,reviewed=True)
+        with patch.object(app.BROKER,'chain',return_value=chain):
+            self.assertEqual(len(self.call(c,'jade_scan?symbol=SPY')['candidates']),1)
+            self.call(c,'option',{**d,'credit_floor':2.16},400)
+            self.call(c,'option',{**d,'buying_power':3000},400)
+            book=self.call(c,'option',d)
+            self.assertEqual((book['opening_cash'],book['upside'],book['risk_reserve']),(214,14,9286))
+            self.call(c,f"jade_position?id={book['id']}&portfolio={other}",code=404)
+            args=dict(event='PackageClose',id=book['id'],portfolio=portfolio,max_debit=10)
+            self.call(c,'lifecycle',args,400)
+            self.assertEqual(self.call(c,'option?portfolio='+portfolio)[0]['events'],[])
+            closed=self.call(c,'lifecycle',{**args,'max_debit':300})
+            self.assertEqual(closed['status'],'Closed'); self.assertEqual(len(closed['events']),3)
+            self.assertAlmostEqual(sum(e['cash'] for e in closed['events']),-245)
+
     def run_direct_scan(self,owner,client,keys,budget=3):
         updates={}
         scanning.run(owner,dict(universe='custom',strategy='fs',date='2026-03-31',symbols=keys,fetch=True),
@@ -251,12 +357,12 @@ class ApiTests(unittest.TestCase):
             calls=[]
             active=0
             peak=0
-            def history(self,key,*,duration,timeout):
+            def history(self,key,*,duration,timeout,end):
                 with lock:
-                    self.calls.append((key,duration)); self.active+=1; self.peak=max(self.peak,self.active)
+                    self.calls.append((key,duration)); self.end=end; self.active+=1; self.peak=max(self.peak,self.active)
                 try:
                     time.sleep(.03)
-                    return [dict(bars[-1],date='2026-03-31')] if duration!='2 Y' else [*bars,dict(bars[-1],date='2026-03-31')]
+                    return [dict(bars[-1],date='2026-03-31')] if duration.endswith(' D') else [*bars,dict(bars[-1],date='2026-03-31')]
                 finally:
                     with lock: self.active-=1
         history=History()
@@ -266,7 +372,8 @@ class ApiTests(unittest.TestCase):
             self.assertEqual(first['fetched'],3)
             self.assertEqual(first['incremental'],1)
             self.assertGreater(history.peak,1)
-            self.assertEqual(dict(history.calls),{'AAA':'5 D','BBB':'2 Y','CCC':'2 Y'})
+            self.assertEqual(dict(history.calls),{'AAA':'5 D','BBB':'3 M','CCC':'3 M'})
+            self.assertEqual(history.end,'20260401-04:00:00')
             second=self.run_direct_scan('speed',history,['AAA','BBB','CCC'])
             self.assertEqual(second['cached'],3)
             self.assertEqual(len(history.calls),3)
@@ -276,7 +383,7 @@ class ApiTests(unittest.TestCase):
         bars=[dict(date=(date(2026,1,1)+timedelta(days=i)).isoformat(),open=100,high=105,low=95,close=101,volume=250000) for i in range(90)]
         class SlowHistory:
             connected=True
-            def history(self,key,*,duration,timeout):
+            def history(self,key,*,duration,timeout,end):
                 if key=='SLOW': time.sleep(.6)
                 return bars
         start=time.monotonic()

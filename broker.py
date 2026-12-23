@@ -129,30 +129,34 @@ class MarketGateway:
                 _, old=self.streams.popitem(last=False)
                 self.ib.cancelMktData(old[0].contract)
             ticker=self.ib.reqMktData(contract,generic)
-            entry=[ticker,None]
+            entry=[ticker,None,{}]
             def received(t):
-                if any(tick.tickType in (0,1,2,3,66,67,69,70) for tick in t.ticks): entry[1]=time.time()
+                stamp=time.time()
+                for tick in t.ticks:
+                    if tick.tickType in (1,66): entry[2]['bid']=stamp
+                    if tick.tickType in (2,67): entry[2]['ask']=stamp
+                    if tick.tickType in (0,1,2,3,66,67,69,70): entry[1]=stamp
             ticker.updateEvent += received
             self.streams[key]=entry
         self.streams.move_to_end(key)
         return self.streams[key]
 
-    def history(self,symbol,*,duration='2 Y',timeout=9):
+    def history(self,symbol,*,duration='2 Y',timeout=9,end=None):
         if not self.connected: raise ValueError('Connect to IBKR or import OHLCV data first')
         async def run():
             from ib_async import Stock
             # SMART USD stock descriptors are accepted directly for history. Avoid a second
             # round trip per ticker; use the qualified contract when one is already cached.
             stock=self.contracts.get(symbol) or Stock(symbol.replace('.',' '),'SMART','USD')
-            bars=await self.ib.reqHistoricalDataAsync(stock,endDateTime='',durationStr=duration,barSizeSetting='1 day',whatToShow='TRADES',useRTH=True,timeout=max(.1,timeout-.5))
+            bars=await self.ib.reqHistoricalDataAsync(stock,endDateTime=end or '',durationStr=duration,barSizeSetting='1 day',whatToShow='TRADES',useRTH=True,timeout=max(.1,timeout-.5))
             return [dict(date=str(b.date)[:10],open=b.open,high=b.high,low=b.low,close=b.close,volume=float(b.volume)) for b in bars]
         future=asyncio.run_coroutine_threadsafe(run(),self.loop)
         try: return future.result(timeout)
         except Exception as e:
             future.cancel(); raise ValueError('IBKR history unavailable for '+symbol) from e
 
-    def chain(self,symbol,expiry):
-        key=(symbol,expiry)
+    def chain(self,symbol,expiry,mode='near'):
+        key=(symbol,expiry,mode)
         with self.lock:
             if self.connected and key not in self.jobs and len(self.jobs)<4:
                 current=self.snapshots.get(key,{})
@@ -177,9 +181,9 @@ class MarketGateway:
 
     async def _load(self,key,generation):
         from ib_async import Option
-        symbol,requested=key
+        symbol,requested,mode=key
         stock=await self._stock(symbol)
-        ut,_=self._stream(stock)
+        ut,_,stock_sides=self._stream(stock)
         if symbol not in self.metadata or time.time()-self.metadata[symbol][1]>21600:
             items=await self.ib.reqSecDefOptParamsAsync(stock.symbol,'',stock.secType,stock.conId)
             params=[p for p in items if p.multiplier=='100' and p.exchange=='SMART']
@@ -188,26 +192,39 @@ class MarketGateway:
         p=self.metadata[symbol][0]
         dates=sorted(d for d in p.expirations if d>=datetime.now(timezone.utc).strftime('%Y%m%d'))
         if not dates or (requested and requested not in dates): raise ValueError('No matching expiry')
-        expiry=requested or dates[0]
+        today=datetime.now(timezone.utc).date()
+        optimal=[d for d in dates if 28<=(datetime.strptime(d,'%Y%m%d').date()-today).days<=45]
+        expiry=requested or (optimal[0] if mode=='jade' and optimal else dates[0])
         spot=clean(ut.marketPrice()) or clean(ut.close)
         for _ in range(8):
             if spot and spot>0: break
             await asyncio.sleep(.2); spot=clean(ut.marketPrice()) or clean(ut.close)
-        result=dict(generation=generation,at=time.time(),expiry=expiry,expiries=dates,spot=spot,rows=[])
-        if spot and spot>0:
-            strikes=sorted(sorted(p.strikes,key=lambda k:abs(k-spot))[:12])
-            ck=(symbol,expiry,tuple(strikes))
+        bid,ask=clean(ut.bid),clean(ut.ask)
+        spot_at=min(stock_sides.get('bid',0),stock_sides.get('ask',0))
+        spot_streaming=bool(ut.marketDataType==1 and bid and ask and 0<bid<=ask and spot_at)
+        result=dict(generation=generation,at=time.time(),expiry=expiry,expiries=dates,spot=(bid+ask)/2 if spot_streaming else spot,spot_at=spot_at,spot_streaming=spot_streaming,rows=[])
+        if spot and spot>0 or isinstance(mode,tuple):
+            if isinstance(mode,tuple):
+                pairs=list(mode)
+            elif mode=='jade':
+                lo=sorted((k for k in p.strikes if k<spot),reverse=True)[:20]
+                hi=sorted(k for k in p.strikes if k>=spot)[:16]
+                pairs=[(k,'P') for k in lo]+[(k,'C') for k in hi]
+            else:
+                strikes=sorted(sorted(p.strikes,key=lambda k:abs(k-spot))[:12])
+                pairs=[(k,r) for k in strikes for r in ('C','P')]
+            ck=(symbol,expiry,tuple(pairs))
             if ck not in self.chains:
-                contracts=[Option(stock.symbol,expiry,k,r,'SMART',multiplier='100',currency='USD',tradingClass=p.tradingClass) for k in strikes for r in ('C','P')]
+                contracts=[Option(stock.symbol,expiry,k,r,'SMART',multiplier='100',currency='USD',tradingClass=p.tradingClass) for k,r in pairs]
                 if len(self.chains)>=32: self.chains.pop(next(iter(self.chains)))
                 self.chains[ck]=await self.ib.qualifyContractsAsync(*contracts)
             entries=[self._stream(c,'100,101,106') for c in self.chains[ck] if c and c.conId]
             if entries and all(x[1] is None for x in entries): await asyncio.sleep(.7)
             previous={(r['strike'],r['right']):r for r in self.snapshots.get(key,{}).get('rows',[]) if r.get('expiry')==expiry}
-            for t,stamp in entries:
+            for t,stamp,sides in entries:
                 c=t.contract; g=t.modelGreeks or t.lastGreeks; bid,ask=clean(t.bid),clean(t.ask)
                 stamped=bool(stamp and bid is not None and ask is not None and 0<=bid<=ask and ask>0)
-                row=dict(expiry=expiry,strike=c.strike,right=c.right,last=clean(t.last),bid=bid,ask=ask,bid_size=clean(t.bidSize),ask_size=clean(t.askSize),delta=clean(g.delta) if g else None,iv=clean(g.impliedVol) if g else None,quote_at=stamp,quality=({1:'Streaming',2:'Frozen',3:'Delayed',4:'Delayed frozen'}.get(t.marketDataType,'Unknown') if stamped else 'Waiting for quotes'))
+                row=dict(expiry=expiry,strike=c.strike,right=c.right,last=clean(t.last),bid=bid,ask=ask,bid_size=clean(t.bidSize),ask_size=clean(t.askSize),delta=clean(g.delta) if g else None,iv=clean(g.impliedVol) if g else None,quote_at=stamp,bid_at=sides.get('bid'),ask_at=sides.get('ask'),quality=({1:'Streaming',2:'Frozen',3:'Delayed',4:'Delayed frozen'}.get(t.marketDataType,'Unknown') if stamped else 'Waiting for quotes'))
                 if not stamped and (old:=previous.get((c.strike,c.right))) and old.get('quote_at'): row={**old,'quality':'Stale'}
                 result['rows'].append(row)
             if not result['rows']: result['error']='No contracts qualified in this strike window.'
