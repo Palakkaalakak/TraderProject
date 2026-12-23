@@ -453,6 +453,8 @@ class Web(BaseHTTPRequestHandler):
                 ticket=option_ticket(c,owner,portfolio,d)
                 if not ticket['available']: raise ValueError(ticket['reason'])
                 if d.get('reviewed') is not True: raise ValueError('Confirm chart, liquidity and event review first')
+                failed=[check['label'] for check in ticket['course_checks'] if check['required'] and not check['passed']]
+                if failed: raise ValueError('Course entry checks not met: '+', '.join(failed))
                 if ticket['opening_cash']<number(d.get('min_cash'),-1e9,1e9): raise ValueError('Quotes moved below your minimum net opening cash')
                 if ticket['risk_reserve'] is None:
                     raise ValueError('Set a paper stress reserve before recording an unbounded-risk position')
@@ -612,7 +614,7 @@ def option_ticket(c,owner,portfolio,d):
         earnings=iso(d.get('earnings_date'))
         if not s.day()<=earnings<expiries[0]: raise ValueError('Choose a known earnings date before the option expiry')
     legs=[dict(index=i,expiry=expiries[g],right=right,qty=qty*ratio,strike=strikes[i],multiplier=100,status='Open',role=role) for i,(role,right,ratio,g) in enumerate(roles)]
-    _,prices=option_quotes(sym,legs)
+    snaps,prices=option_quotes(sym,legs)
     if not prices: return dict(available=False,reason='Waiting for fresh bid/ask and enough quoted size on every selected contract. Check the expiry and strikes.')
     for leg,(price,stamp) in zip(legs,prices): leg.update(premium=price,quote_at=stamp,quote_quality='Streaming')
     cash=round(-sum(l['qty']*l['premium']*100 for l in legs)-fees,2)
@@ -622,6 +624,17 @@ def option_ticket(c,owner,portfolio,d):
         raise ValueError('This preset requires a net credit after fees')
     payoff=r.option_payoff(legs,cash,shares,basis)
     if payoff and not shares and payoff['best'] is not None and payoff['best']<=0: raise ValueError('No positive expiration payoff at the received prices')
+    checks=[]
+    if key in ('bull-call','bear-put'):
+        risk=-payoff['worst']; maximum=payoff['best']; risk_budget=.02*active_portfolio(c,owner,portfolio)['capital']
+        spot=next((snap.get('spot') for snap in snaps if snap.get('spot_streaming') and 0<=time.time()-snap.get('spot_at',0)<=25),None)
+        contract=next((row for snap in snaps for row in snap.get('rows',[]) if row['strike']==legs[0]['strike'] and row['right']==legs[0]['right'] and row['expiry']==legs[0]['expiry'].replace('-','')), {})
+        delta=contract.get('delta'); dte=(date.fromisoformat(expiries[0])-date.fromisoformat(s.day())).days
+        checks=[dict(label='Reward at least 2× maximum loss',value=round(maximum/risk,3) if risk>0 else None,passed=risk>0 and maximum>=2*risk,required=True),
+                dict(label='Debit below 2% of configured paper capital (account-value proxy)',value=round(risk_budget,2),passed=risk<risk_budget,required=True),
+                dict(label='Underlying above $20',value=spot,passed=spot>20 if spot is not None else None,required=key=='bull-call'),
+                dict(label='Long option near 0.50–0.60 absolute delta',value=delta,passed=.50<=abs(delta)<=.60 if delta is not None else None,required=False),
+                dict(label='Expiration: about 30 days preferred',value=dte,passed=None,required=False)]
     if shares: reserve=shares*basis+max(0,-cash)
     elif key in ('cash-secured','wheel-put'): reserve=100*qty*strikes[0]
     elif key=='crouching': reserve=100*qty*strikes[0]+max(0,-cash)
@@ -629,7 +642,7 @@ def option_ticket(c,owner,portfolio,d):
     elif payoff is None: reserve=max(0,-cash)
     else: reserve=number(d.get('stress_reserve'),1,1e8) if payoff['worst'] is None else max(0,-payoff['worst'])
     return dict(available=True,strategy=key,name=name,symbol=sym,legs=legs,opening_cash=cash,opening_fees=fees,
-                stock_shares=shares,share_basis=basis,earnings_date=earnings,payoff=payoff,
+                stock_shares=shares,share_basis=basis,earnings_date=earnings,payoff=payoff,course_checks=checks,
                 risk_reserve=round(reserve,2) if reserve is not None else None,allocation=option_allocation(c,owner,portfolio))
 
 
@@ -643,7 +656,7 @@ def validate_option_roll(book,leg,new):
         if long_call and new['expiry']<long_call['expiry'] and new['strike']<long_call['strike']: return
     if key in ('diagonal','hammer','c2d','calendar-call','calendar-put','collar'):
         hedge=next((l for l in legs if l['qty']>0 and l['right']==leg['right']),None)
-        if hedge and new['expiry']<hedge['expiry'] and (new['strike']>=hedge['strike'] if leg['right']=='C' else new['strike']==hedge['strike']): return
+        if hedge and new['expiry']<hedge['expiry'] and (new['strike']>=hedge['strike'] if leg['right']=='C' else new['strike']<=hedge['strike']): return
     raise ValueError('Replacement would leave the named structure unprotected. Close and reopen the complete package instead.')
 
 

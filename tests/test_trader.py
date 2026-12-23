@@ -451,13 +451,26 @@ class ApiTests(unittest.TestCase):
             self.assertFalse(self.call(c,'option_ticket',{**req,'qty':4})['available'])
             t=self.call(c,'option_ticket',req)
             self.assertEqual(t['payoff'],dict(best=79,worst=-121,breakevens=[102.21]))
-            self.call(c,'option',{**req,'min_cash':-120,'reviewed':True},400)
-            book=self.call(c,'option',{**req,'min_cash':-121,'reviewed':True})
+            self.assertFalse(t['course_checks'][0]['passed'])
+            self.call(c,'option',{**req,'min_cash':-121,'reviewed':True},400)
+            chain['rows'][2].update(bid=1.60,ask=1.70)
+            self.assertTrue(self.call(c,'option_ticket',req)['course_checks'][0]['passed'])
+            self.call(c,'option',{**req,'min_cash':-60,'reviewed':True},400)
+            book=self.call(c,'option',{**req,'min_cash':-61,'reviewed':True})
             self.call(c,'lifecycle',dict(portfolio=portfolio,id=book['id'],event='Close',leg=0,premium=2),400)
             mark=self.call(c,f'option_mark?id={book["id"]}&portfolio={portfolio}')
-            self.assertEqual(mark['close_cash'],95)
-            closed=self.call(c,'lifecycle',dict(portfolio=portfolio,id=book['id'],event='PackageClose',max_debit=-90))
+            self.assertEqual(mark['close_cash'],40)
+            closed=self.call(c,'lifecycle',dict(portfolio=portfolio,id=book['id'],event='PackageClose',max_debit=-35))
             self.assertEqual(closed['status'],'Closed')
+
+    def test_collar_equality_and_put_calendar_roll_direction(self):
+        self.assertTrue(r.valid_option_strikes('collar',[105,95,100,105]))
+        self.assertFalse(r.valid_option_strikes('collar',[104,95,100,105]))
+        leg=dict(qty=-1,right='P',status='Open',strike=100,expiry='2027-02-01')
+        hedge=dict(qty=1,right='P',status='Open',strike=100,expiry='2027-06-01')
+        book=dict(strategy='calendar-put',legs=[leg,hedge])
+        app.validate_option_roll(book,leg,dict(leg,strike=95,expiry='2027-03-01'))
+        with self.assertRaises(ValueError): app.validate_option_roll(book,leg,dict(leg,strike=105,expiry='2027-03-01'))
 
     def test_multi_expiry_settlement_preserves_deferred_leg(self):
         near='2026-01-09'; far='2099-01-17'; legs=[dict(index=0,expiry=near,right='C',strike=100,qty=-1,status='Open'),dict(index=1,expiry=far,right='C',strike=95,qty=1,status='Open')]

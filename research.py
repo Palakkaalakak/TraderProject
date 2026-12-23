@@ -209,16 +209,16 @@ HISTORY_PROFILE = {
     'base': (365, 304), 'explosive': (61, 209), 'impulse': (16, 252),
     'fs': (6, 50), 'flush': (11, 60), 'ibb': (7, 53), 'ucdc': (6, 74),
 }
-RULESET = 'daily-grades-v1'
+RULESET = 'daily-grades-v2'
 GRADE_RULES = {
     'cap': ('TOS baseline; optional TC2000 variant', 'Strict higher low on the second bar (One White Soldier candle relationships)', 'Bar 1 undercuts the previous 130 lows; both %R readings below −80 on bar 1; bullish benchmark; 1R/2R runway; a fresh washout (TraderLab proxy)', 'Course Filter B: five consecutive bearish bars with lower highs'),
     'trend': ('TC2000 combined, common gates applied to all SMA branches', 'Pin bar, engulfing, or soldier/crow confirmation', 'Confirmation tests and reclaims the qualifying SMA on the signal bar; verify horizontal support/resistance manually'),
-    'smr': ('TC2000 EMA band excursion and stochastic turn', 'Stochastic returns through 20/80 with a directional confirmation candle', 'Band touch and oversold/overbought reading overlap; benchmark aligned (index preferred, SPY proxy)'),
+    'smr': ('TC2000 EMA band excursion and stochastic turn', 'Stochastic %K recovers through 20/80 with a directional %K/%D crossover and confirmation candle', 'Band touch and oversold/overbought reading overlap; benchmark aligned (index preferred, SPY proxy)'),
     'bmr': ('TC2000 20 SMA Bollinger excursion and fresh 50-bar extreme', 'Strict pin and a new 130-session extreme', '1R room to EMA20 and 2R room to SMA50; benchmark with EMA20 and MACD aligned; verify oscillator divergence manually'),
-    'base': ('TC2000 365-bar trend template; not a breakout trigger', 'Bullish close above preceding three highs (TraderLab proxy for a tight pullback break)', 'Breakout volume above 50-bar mean; independently verify the base and ratings'),
-    'explosive': ('TC2000 trend, momentum and contraction', '7–25-bar pullback, no more than 25% below the flag peak; bullish close above last two highs (trendline proxy)', 'Breakout volume exceeds average during the flag; still draw and verify the actual trendline'),
+    'base': ('TC2000 365-bar trend template; not a breakout trigger', 'Bullish close above preceding three highs (TraderLab proxy for a tight pullback break)', 'EMA20 above EMA40 at entry and breakout volume above 50-bar mean; verify the actual base and ratings'),
+    'explosive': ('TC2000 trend, momentum and contraction', '7–25-bar pullback, no more than 25% below the flag peak; bullish close above last two highs (trendline proxy)', 'EMA20 above EMA40, SMA50 above SMA150, and breakout volume above flag average; verify the 90% pole and trendline manually'),
     'impulse': ('TOS MACD or 6/18 EMA branch, with EMA stack', 'Both uploaded TOS signal branches agree', 'Signal-bar close in the trend direction relative to prior close (TraderLab proxy, not a course requirement)'),
-    'fs': ('TC2000 mother-bar false break, plus separate PAM volume gate', 'Prior opposing price action and execution at a reclaimed 20/50 SMA (continuation branch)', 'Confirm prior directional SMA50 cross, no retrace to origin (anchor proxy), and no opposite-side false break'),
+    'fs': ('TC2000 mother-bar false break, plus separate PAM volume gate', 'Mother/baby range containment and strict reclaim, plus opposing price action and 20/50 SMA reclaim (continuation branch)', 'Confirm prior directional SMA50 cross, no retrace to origin (anchor proxy), and no opposite-side false break'),
     'flush': ('TC2000 DR/UR, plus separate PAM volume gate', 'Execution close back through the nearest previously confirmed swing level after a sweep (pivot proxy)', 'Reclaim within five bars of the first sweep; chart verification still required'),
     'ibb': ('TC2000 inside/mother pair; paper watch setup, not a fill', 'First break above/below the mother bar within six bars; no prior opposite break', 'First break within five bars (course preference); the daily scanner does not substitute for weekly review'),
     'ucdc': ('TC2000 SMA/ATR interactions, plus separate PAM volume gate', 'Execution close aligned with the 50 SMA flow', 'Five consecutive closes on that side of SMA50; ABCD and conflicting swing levels are manual'),
@@ -304,17 +304,21 @@ def grade_checks(key, direction, bars, benchmark=()):
         return [[pill('Directional pin, engulfing, or soldier/crow',chart_direction,chart_direction)], [pill('Signal-bar SMA test and reclaim',levels,bool(levels))]]
     if key=='smr':
         st=[stochastic(bars,i) for i in range(4,n)]; k=ema(st,3); slow=ema(k,3); threshold=20 if d==1 else 80
-        recover=d*(k[-1]-threshold)>0 and any(d*(z-threshold)<0 for z in k[-3:]+slow[-3:]); e20=ema(c,20)
+        recover=d*(k[-1]-threshold)>0 and any(d*(z-threshold)<0 for z in k[-3:]); e20=ema(c,20)
+        cross=any(d*(k[i]-slow[i])>0>=d*(k[i-1]-slow[i-1]) for i in (-3,-2,-1))
         overlap=any(d*(x[-1-i]-e20[-1-i])<=-2*pstdev(c[n-i-20:n-i]) and min(d*(k[-1-i]-threshold),d*(slow[-1-i]-threshold))<0 for i in range(3))
-        return [[pill('Stochastic %K recovers past threshold',round(k[-1],2),recover),pill('Confirmation candle',chart_direction or full,chart_direction or full)], [pill('Band excursion and stochastic extreme overlap',overlap,overlap),pill('Benchmark aligned to EMA20',market,market)]]
+        return [[pill('Stochastic %K recovers past threshold',round(k[-1],2),recover),pill('Directional %K/%D cross within three bars',cross,cross),pill('Confirmation candle',chart_direction or full,chart_direction or full)], [pill('Band excursion and stochastic extreme overlap',overlap,overlap),pill('Benchmark aligned to EMA20',market,market)]]
     if key=='bmr':
         edge=min(d*z for z in x[-131:-1]); return [[pill('Strict pin wick ≥ ⅔',round(wick/width,3) if width else 0,pin),pill('Fresh 130-bar extreme',d*edge,len(bars)>=131 and d*x[-1]<edge)],[*runway(),pill('Benchmark aligned to EMA20',market,market),pill('Benchmark MACD vs. signal aligned',market_macd,market_macd)]]
+    if key in ('base','explosive'):
+        fast,slow=ema(c,20)[-1],ema(c,40)[-1]
+        entry_trend=pill('Entry EMA20 above EMA40',round(fast-slow,4),fast>slow)
     if key=='base':
-        ceiling=max(h[-4:-1]); return [[pill('Bullish close above prior three-bar ceiling (proxy)',ceiling,p>max(o[-1],ceiling))], [pill('Breakout volume exceeds 50-bar mean',round(v[-1]/max(1,mean(v[-50:])),2),v[-1]>mean(v[-50:]))]]
+        ceiling=max(h[-4:-1]); return [[pill('Bullish close above prior three-bar ceiling (proxy)',ceiling,p>max(o[-1],ceiling))], [entry_trend,pill('Breakout volume exceeds 50-bar mean',round(v[-1]/max(1,mean(v[-50:])),2),v[-1]>mean(v[-50:]))]]
     if key=='explosive':
         peak=max(range(n-27,n-8),key=h.__getitem__); pullback=(h[peak]-min(l[peak+1:-1]))/h[peak]
         flag=all(z<=h[peak] for z in h[peak+1:-1]) and pullback<=.25 and p>max(o[-1],*h[-3:-1]); rel=v[-1]/max(1,mean(v[peak+1:-1]))
-        return [[pill('7–25 bar flag and close above prior two highs (proxy)',round(pullback*100,2),flag)], [pill('Breakout volume above flag mean',round(rel,2),rel>1)]]
+        return [[pill('7–25 bar flag and close above prior two highs (proxy)',round(pullback*100,2),flag)], [entry_trend,pill('SMA50 above SMA150',round(avg(50)-avg(150),4),avg(50)>avg(150)),pill('Breakout volume above flag mean',round(rel,2),rel>1)]]
     if key=='impulse':
         macd=[a-b for a,b in zip(ema(c,12),ema(c,26))]; hist=[a-b for a,b in zip(macd,ema(macd,9))]; diff=[a-b for a,b in zip(ema(c,6),ema(c,18))]
         both=all(any(d*z[-i]>0>=d*z[-i-1] for i in (1,2)) for z in (hist,diff))
@@ -322,9 +326,9 @@ def grade_checks(key, direction, bars, benchmark=()):
     if key=='fs':
         opposing=any(d*(c[i]-o[i])<0 for i in range(-5,-1)); levels=[m for m in (20,50) if d*(x[-1]-avg(m))<=0<=d*(p-avg(m))]
         crosses=[i for i in range(2,min(26,n-50)) if d*(c[-1-i]-avg(50,i))>0>=d*(c[-2-i]-avg(50,i+1))]
-        mothers=force_mothers(x,y,p,d)
+        mothers=[i for i in force_mothers(x,y,p,d) if d*(y[-1-i]-y[-i])>=0 and d*(p-x[-1-i])>0]
         clear=[i for i in mothers if all(d*(z-y[-1-i])<=0 for z in y[-i+1:-1])]
-        return [[pill('Prior opposing bar',opposing,opposing),pill('Execution reclaims SMA20/50',levels,bool(levels))],
+        return [[pill('Baby range contained and close strictly reclaims mother level',mothers,bool(mothers)),pill('Prior opposing bar',opposing,opposing),pill('Execution reclaims SMA20/50',levels,bool(levels))],
                 [pill('Retest holds latest directional 50 SMA cross (proxy)',crosses[0] if crosses else None, (min(d*z for z in x[-crosses[0]:])>d*c[-1-crosses[0]]) if crosses else None),
                  pill('No conflicting opposite-side excursion',clear,bool(clear))]]
     if key=='flush':
@@ -480,7 +484,7 @@ def valid_option_strikes(key, x):
     if key=='hammer': return x[0]>=x[1]
     if key in ('calendar-call','calendar-put','c2d','synthetic-long','synthetic-short'): return x[0]==x[1]
     if key=='crouching': return x[0]<x[1]<x[2]
-    if key=='collar': return x[1]<x[2]<x[3]<x[0] and x[2]-x[1]<=10
+    if key=='collar': return x[1]<x[2]<x[3]<=x[0] and x[2]-x[1]<=10
     return True
 
 
