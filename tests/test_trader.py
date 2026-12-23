@@ -13,6 +13,7 @@ from urllib.request import HTTPCookieProcessor, Request, build_opener
 from unittest.mock import patch
 
 import app
+import traderlab_cli as cli
 import broker
 import scanning
 import github_workspace as gh
@@ -204,6 +205,27 @@ class ApiTests(unittest.TestCase):
             self.assertNotEqual(result['state'],'error',result.get('message'))
             time.sleep(.02)
         self.fail('Scan did not complete')
+
+    def test_cli_signin_read_scan_and_logout(self):
+        self.call(self.client(),'signup',{'name':'cli-user','password':'cli-test-password'})
+        with patch.object(cli,'SESSION_DIR',s.DATA), patch.object(cli.sys.stdin,'isatty',return_value=True), patch.object(cli.sys.stderr,'isatty',return_value=True), patch.object(cli,'getpass',return_value='cli-test-password'):
+            client=cli.Client(self.server.server_port)
+            with self.assertRaisesRegex(ValueError,'HTTP 401'):
+                client.request('dashboard')
+            self.assertEqual(client.login('cli-user')['name'],'cli-user')
+            self.assertEqual(client.request('strategy_guide',{'key':'cap'})[0]['strategy']['key'],'cap')
+            job=client.request('scan',data={'strategy':'cap','symbols':'SPY','fetch':False})[0]
+            self.assertEqual(client.request('scan_job',{'id':job['id']})[0]['id'],job['id'])
+            old=client.file.read_text(encoding='ascii')
+            client.logout()
+            self.assertFalse(client.file.exists())
+            # A copied old session may not be used after server-side revocation.
+            client.file.write_text(old,encoding='ascii')
+            try:
+                with self.assertRaisesRegex(ValueError,'HTTP 401'):
+                    client.request('dashboard')
+            finally:
+                client.file.unlink()
 
     def test_auth_first_and_scanner_uses_only_imported_data(self):
         c=self.client(); self.assertIsNone(self.call(c,'session')['name'])
