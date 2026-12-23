@@ -329,7 +329,7 @@ def grade_checks(key, direction, bars, benchmark=()):
         mothers=[i for i in force_mothers(x,y,p,d) if d*(y[-1-i]-y[-i])>=0 and d*(p-x[-1-i])>0]
         clear=[i for i in mothers if all(d*(z-y[-1-i])<=0 for z in y[-i+1:-1])]
         return [[pill('Baby range contained and close strictly reclaims mother level',mothers,bool(mothers)),pill('Prior opposing bar',opposing,opposing),pill('Execution reclaims SMA20/50',levels,bool(levels))],
-                [pill('Retest holds latest directional 50 SMA cross (proxy)',crosses[0] if crosses else None, (min(d*z for z in x[-crosses[0]:])>d*c[-1-crosses[0]]) if crosses else None),
+                [pill('Retest holds latest directional 50 SMA cross (proxy)',crosses[0] if crosses else None, bool(crosses and min(d*z for z in x[-crosses[0]:])>d*c[-1-crosses[0]])),
                  pill('No conflicting opposite-side excursion',clear,bool(clear))]]
     if key=='flush':
         pivots=[i for i in range(max(3,n-45),n-7) if d*x[i]<min(d*z for z in x[i-3:i]+x[i+1:i+4])]; pivot=x[pivots[-1]] if pivots else None

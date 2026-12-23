@@ -1,6 +1,6 @@
 import asyncio
 import json
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 import random
 from http.cookiejar import CookieJar
 from pathlib import Path
@@ -77,8 +77,12 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(asyncio.CancelledError): await task
 
 
+def session_bars(end='2026-03-31', n=60):
+    return [dict(date=d,open=100,high=105,low=95,close=101,volume=250000) for d in scanning.session_dates(end,n)]
+
+
 def cap_fixture():
-    bars=[dict(date=(date(2025,1,1)+timedelta(days=i)).isoformat(),open=40,high=41,low=39,close=40,volume=200000) for i in range(285)]
+    bars=[dict(date=d,open=40,high=41,low=39,close=40,volume=200000) for d in scanning.session_dates('2026-03-31',285)]
     for i,level in enumerate((39,36,33,29,22),start=len(bars)-6):
         bars[i].update(high=level,open=level-.3,close=level-2.8,low=level-3)
     bars[-1].update(open=20,low=19.8,close=22.5,high=23)
@@ -161,7 +165,7 @@ class ResearchTests(unittest.TestCase):
         self.assertLess(r.history_bars('fs'),r.history_bars('cap'))
         self.assertEqual(r.history_bars('cap',1,True),60)
         self.assertEqual(r.history_bars('bmr',2),131)
-        self.assertFalse(scanning.history_request([{'date':'2027-02-01'}],date(2026,6,2),1)[1])
+        self.assertEqual(scanning.session_coverage([{'date':'2027-02-01'}],('2026-06-02',)),{})
 
     def test_jade_discovery_requires_sided_fresh_quotes_and_delta(self):
         stamp=time.time(); chain=jade_fixture(stamp)
@@ -210,12 +214,17 @@ class ApiTests(unittest.TestCase):
             return json.loads(raw) if response.headers.get_content_type()=='application/json' else raw.decode('utf-8-sig')
 
     def wait_scan(self,client,job):
-        for _ in range(100):
+        result=self.wait_job(client,job)
+        self.assertEqual(result['state'],'done',result.get('message'))
+        self.assertEqual(result['report']['coverage'],'complete')
+        return result['report']
+
+    def wait_job(self,client,job):
+        for _ in range(250):
             result=self.call(client,'scan_job?id='+job['id'])
-            if result['state']=='done': return result['report']
-            self.assertNotEqual(result['state'],'error',result.get('message'))
+            if result['state'] in ('done','error'): return result
             time.sleep(.02)
-        self.fail('Scan did not complete')
+        self.fail('Scan did not reach a terminal state')
 
     def test_fundamentals_browser_job_cache_and_account_scope(self):
         client,other=self.client(),self.client()
@@ -269,7 +278,7 @@ class ApiTests(unittest.TestCase):
         dash=self.call(c,'dashboard'); self.assertEqual((dash['pnl'],dash['closed'],dash['equity']),(0,0,0)); self.assertEqual(dash['signals'],[]); self.assertIsNone(dash['portfolio']); self.assertEqual(self.call(c,'portfolios'),[])
         self.assertEqual(self.call(c,'history?symbol=SPY')['bars'],[])
         self.assertEqual(self.call(c,'chain?symbol=SPY').get('rows',[]),[])
-        candles='date,open,high,low,close,volume\n'+'\n'.join(f'{date(2026,1,1)+timedelta(days=i)},100,105,95,101,250000' for i in range(90))
+        candles='date,open,high,low,close,volume\n'+'\n'.join(f'{d},100,105,95,101,250000' for d in scanning.session_dates('2026-03-31',90))
         self.call(c,'import',{'symbol':'SPY','csv':candles})
         out=self.wait_scan(c,self.call(c,'scan',{'universe':'imported','strategy':'smr','date':'2026-03-31'})); self.assertEqual(out['checked'],1); self.assertEqual(out['eligible']['smr'][0]['symbol'],'SPY')
         self.assertEqual(self.call(c,'scan_runs')[0]['id'],out['id'])
@@ -344,9 +353,12 @@ class ApiTests(unittest.TestCase):
 
     def test_auto_universe_and_guides(self):
         c=self.client(); self.call(c,'signup',{'name':'universes','password':'universe-test-pass'})
+        with s.db() as db:
+            for ticker in ('SPY','AMD','META'):
+                s.put(db,'universes','history',dict(bars=session_bars(n=365),source='Imported CSV'),ticker)
         with patch.object(universes,'members',side_effect=lambda u:(['SPY'] if u=='sp500' else ['AMD','META'],u,False)) as source:
-            default=self.wait_scan(c,self.call(c,'scan',{'strategy':'base'}))
-            filtered=self.wait_scan(c,self.call(c,'scan',{'strategy':'smr'}))
+            default=self.wait_scan(c,self.call(c,'scan',{'strategy':'base','date':'2026-03-31'}))
+            filtered=self.wait_scan(c,self.call(c,'scan',{'strategy':'smr','date':'2026-03-31'}))
             self.assertEqual((default['requested'],filtered['requested']),(1,2))
             self.assertEqual([x.args[0] for x in source.call_args_list],['sp500','us'])
         for strategy in self.call(c,'strategies'):
@@ -399,15 +411,14 @@ class ApiTests(unittest.TestCase):
             self.assertEqual(closed['status'],'Closed'); self.assertEqual(len(closed['events']),3)
             self.assertAlmostEqual(sum(e['cash'] for e in closed['events']),-245)
 
-    def run_direct_scan(self,owner,client,keys,budget=3):
+    def run_direct_scan(self,owner,client,keys,budget=3,**settings):
         updates={}
-        scanning.run(owner,dict(universe='custom',strategy='fs',date='2026-03-31',symbols=keys,fetch=True),
+        scanning.run(owner,{**dict(universe='custom',strategy='fs',date='2026-03-31',symbols=keys,fetch=True),**settings},
                      owner+'-run',updates.update,client,app.candles,app.make_signal,time.monotonic()+budget)
-        return updates['report']
+        return updates
 
     def test_parallel_history_and_incremental_cache(self):
-        start=date(2026,1,1)
-        bars=[dict(date=(start+timedelta(days=i)).isoformat(),open=100,high=105,low=95,close=101,volume=250000) for i in range(89)]
+        bars=session_bars()
         lock=threading.Lock()
         class History:
             connected=True
@@ -419,25 +430,25 @@ class ApiTests(unittest.TestCase):
                     self.calls.append((key,duration)); self.end=end; self.active+=1; self.peak=max(self.peak,self.active)
                 try:
                     time.sleep(.03)
-                    return [dict(bars[-1],date='2026-03-31')] if duration.endswith(' D') else [*bars,dict(bars[-1],date='2026-03-31')]
+                    return bars[-1:] if duration=='2 D' else bars
                 finally:
                     with lock: self.active-=1
         history=History()
-        with s.db() as c: s.put(c,'speed','history',dict(bars=bars,source='IBKR daily history'),'AAA')
+        with s.db() as c: s.put_broker_history(c,'AAA',dict(bars=bars[:-1],source='IBKR daily history'))
         with patch.multiple(scanning,REQUESTS_PER_SECOND=1000,NEXT_REQUEST=0):
-            first=self.run_direct_scan('speed',history,['AAA','BBB','CCC'])
+            first=self.run_direct_scan('speed',history,['AAA','BBB','CCC'])['report']
             self.assertEqual(first['fetched'],3)
             self.assertEqual(first['incremental'],1)
             self.assertGreater(history.peak,1)
-            self.assertEqual(dict(history.calls),{'AAA':'5 D','BBB':'3 M','CCC':'3 M'})
+            self.assertEqual(dict(history.calls),{'AAA':'2 D','BBB':'72 D','CCC':'72 D'})
             self.assertEqual(history.end,'20260401-04:00:00')
-            second=self.run_direct_scan('speed',history,['AAA','BBB','CCC'])
+            second=self.run_direct_scan('speed',history,['AAA','BBB','CCC'])['report']
             self.assertEqual(second['cached'],3)
             self.assertEqual(len(history.calls),3)
-        with s.db() as c: self.assertEqual(len(s.cached_broker_history(c,'AAA')['bars']),90)
+        with s.db() as c: self.assertEqual(len(s.cached_broker_history(c,'AAA')['bars']),60)
 
     def test_scan_continues_past_target_without_dropping_tickers(self):
-        bars=[dict(date=(date(2026,1,1)+timedelta(days=i)).isoformat(),open=100,high=105,low=95,close=101,volume=250000) for i in range(90)]
+        bars=session_bars()
         class SlowHistory:
             connected=True
             def history(self,key,*,duration,timeout,end):
@@ -445,18 +456,17 @@ class ApiTests(unittest.TestCase):
                 return bars
         start=time.monotonic()
         with patch.multiple(scanning,REQUESTS_PER_SECOND=1000,NEXT_REQUEST=0):
-            report=self.run_direct_scan('deadline',SlowHistory(),['FAST','SLOW'],budget=.25)
+            report=self.run_direct_scan('deadline',SlowHistory(),['FAST','SLOW'],budget=.25)['report']
         self.assertGreaterEqual(time.monotonic()-start,.6)
-        self.assertFalse(report['time_limit'])
         self.assertTrue(report['target_exceeded'])
-        self.assertEqual(report['unfinished'],[])
+        self.assertEqual(report['coverage'],'complete')
         self.assertEqual(report['checked'],2)
         with s.db() as c:
             self.assertIsNotNone(s.cached_broker_history(c,'FAST'))
             self.assertIsNotNone(s.get(c,'deadline','scan_runs',report['id']))
 
     def test_cold_fetch_overlaps_cached_evaluation_and_is_shared(self):
-        bars=[dict(date=(date(2026,3,31)-timedelta(days=59-i)).isoformat(),open=100,high=105,low=95,close=101,volume=250000) for i in range(60)]
+        bars=session_bars()
         begun=threading.Event(); evaluated=threading.Event()
         class Market:
             connected=True
@@ -473,7 +483,7 @@ class ApiTests(unittest.TestCase):
             return original(data,*args)
         market=Market()
         with patch.object(r,'grade_matches',side_effect=measure), patch.multiple(scanning,NEXT_REQUEST=0):
-            first=self.run_direct_scan('pipeline',market,['COLD','WARM'])
+            first=self.run_direct_scan('pipeline',market,['COLD','WARM'])['report']
             self.assertEqual((first['cached'],first['fetched']), (1,1))
         with s.db() as db:
             self.assertEqual(s.market_history(db,'another','COLD')['bars'],bars)
@@ -482,8 +492,91 @@ class ApiTests(unittest.TestCase):
             s.put(db,'another','history',dict(bars=priv,source='Imported CSV'),'COLD')
             self.assertEqual(s.market_history(db,'another','COLD')['bars'],priv)
         with patch.multiple(scanning,NEXT_REQUEST=0):
-            second=self.run_direct_scan('third',market,['COLD'])
+            second=self.run_direct_scan('third',market,['COLD'])['report']
         self.assertEqual((market.calls,second['broker_cache_reused']),(['COLD'],1))
+
+    def test_calendar_holiday_and_early_close(self):
+        utc=lambda d,h,m: datetime(2026,12,d,h,m,tzinfo=timezone.utc)
+        self.assertEqual(scanning.last_session('2026-12-25',utc(26,18,0)),date(2026,12,24))
+        self.assertEqual(scanning.last_session('2026-12-24',utc(24,18,14)),date(2026,12,23))
+        self.assertEqual(scanning.last_session('2026-12-24',utc(24,18,15)),date(2026,12,24))
+        self.assertNotIn('2025-01-09',scanning.session_dates('2025-01-10',5))
+        self.assertNotIn('2026-04-03',scanning.session_dates('2026-04-06',5))
+
+    def test_interior_gap_repair_retries_stale_bars_and_ignores_legacy_marker(self):
+        bars=session_bars(); missing=bars[55]
+        class Feed:
+            connected=True
+            calls=[]
+            def history(self,key,*,duration,end,timeout):
+                self.calls.append((duration,end))
+                return [bars[54]] if len(self.calls)==1 else [missing]
+        feed=Feed()
+        with s.db() as db:
+            s.put_broker_history(db,'GAP',dict(bars=bars[:55]+bars[56:],source='IBKR daily history',scan_attempts={'2026-03-31':500}))
+        with patch.multiple(scanning,REQUESTS_PER_SECOND=1000,NEXT_REQUEST=0,RETRY_DELAY=.01):
+            first=self.run_direct_scan('gap',feed,['GAP'])['report']
+            second=self.run_direct_scan('gap2',feed,['GAP'])['report']
+        _,end=scanning.history_request((missing['date'],),'2026-03-31')
+        self.assertEqual(feed.calls,[('2 D',end),('4 D',end)])
+        self.assertEqual((first['incremental'],second['history_requests']),(1,0))
+
+    def test_truncated_fetch_requests_only_missing_older_interval(self):
+        bars=session_bars()
+        class Feed:
+            connected=True
+            calls=[]
+            def history(self,key,*,duration,end,timeout):
+                self.calls.append((duration,end))
+                return bars[-20:] if len(self.calls)==1 else bars[-50:-20]
+        feed=Feed()
+        with patch.multiple(scanning,REQUESTS_PER_SECOND=1000,NEXT_REQUEST=0):
+            result=self.run_direct_scan('truncate',feed,['TRUNC'])['report']
+        self.assertEqual(result['history_requests'],2)
+        self.assertEqual(feed.calls[1],scanning.history_request(tuple(b['date'] for b in bars[-50:-20]),'2026-03-31'))
+
+    def test_unresolved_scan_saves_no_signals_reports_or_watchlists(self):
+        c=self.client(); self.call(c,'signup',{'name':'coverage','password':'coverage-test-password'})
+        bars,_=cap_fixture()
+        class Feed:
+            connected=True
+            calls=[]
+            def history(self,key,**kwargs):
+                self.calls.append(key)
+                if key=='DENIED': raise broker.history_error(162,'No market data permissions')
+                return bars if key=='PASS' else bars[-30:-1]
+        feed=Feed()
+        with patch.object(app,'BROKER',feed), patch.multiple(scanning,REQUESTS_PER_SECOND=1000,NEXT_REQUEST=0,RETRY_DELAY=.01):
+            for output in ('entries','matched'):
+                j=self.wait_job(c,self.call(c,'scan',dict(strategy='cap',symbols='PASS DENIED SHORTFALL',date=bars[-1]['date'],fetch=True,output=output)))
+                self.assertEqual((j['state'],j['code'],j['checked'],j['total']),('error','coverage_incomplete',1,3))
+                self.assertEqual({b['symbol'] for b in j['blockers']},{'SHORTFALL','DENIED'})
+                self.assertNotIn('report',j)
+                self.assertEqual(j['candidates'],[])
+        self.assertEqual(feed.calls.count('DENIED'),2)
+        self.assertEqual(feed.calls.count('SHORTFALL'),2*len(scanning.RETRIES))
+        for route in ('scan_runs','signals','scan_watchlists'): self.assertEqual(self.call(c,route),[])
+        with s.db() as db:
+            self.assertEqual(s.cached_broker_history(db,'SHORTFALL')['bars'],bars[-30:-1])
+            s.put(db,'coverage','scan_runs',dict(eligible={},missing=['DENIED']),'legacy')
+        self.assertIsNone(self.call(c,'scanner_workspace')['latest'])
+        self.call(c,'scan_watchlists',dict(scan_id='legacy',name='Do not save',source='matched'),400)
+
+    def test_private_gap_and_missing_benchmark_are_not_non_matches(self):
+        bars,benchmark=cap_fixture()
+        class Offline: connected=False
+        with s.db() as db:
+            for sym,data in [('PASS',bars),('PRIVATE',bars[:-2]+bars[-1:]),('SPY',benchmark[:-2]+benchmark[-1:])]:
+                s.put(db,'context','history',dict(bars=data,source='Imported CSV'),sym)
+            s.put_broker_history(db,'PRIVATE',dict(bars=bars,source='IBKR daily history'))
+        blocked=self.run_direct_scan('context',Offline(),['PRIVATE'],strategy='cap')
+        self.assertEqual(blocked['blockers'][0]['sample_sessions'],[bars[-2]['date']])
+        self.assertIn('Private data',blocked['blockers'][0]['reason'])
+        blocked=self.run_direct_scan('context',Offline(),['PASS'],strategy='cap',grade=3,fetch=False)
+        self.assertEqual(blocked['state'],'error')
+        self.assertIn('benchmark',blocked['blockers'][0]['reason'])
+        passed=self.run_direct_scan('context',Offline(),['PASS'],strategy='cap',grade=2,fetch=False)
+        self.assertEqual(passed['report']['matches'],1)
 
     def test_legacy_cache_migration_keeps_imports_private(self):
         with s.db() as db:

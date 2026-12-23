@@ -292,7 +292,7 @@ class Web(BaseHTTPRequestHandler):
             if route=='portfolios': return portfolios(c,owner)
             if route in ('trades','experiments','option'): return s.ledger(c,owner,route,portfolio)
             if route=='scanner_workspace':
-                report=c.execute("SELECT body FROM records WHERE owner=? AND kind='scan_runs' AND json_type(body,'$.eligible') IS NOT NULL ORDER BY rowid DESC LIMIT 1",(owner,)).fetchone()
+                report=c.execute("SELECT body FROM records WHERE owner=? AND kind='scan_runs' AND json_extract(body,'$.coverage')='complete' ORDER BY rowid DESC LIMIT 1",(owner,)).fetchone()
                 return {'signals':s.records(c,owner,'signals'),'latest':json.loads(report[0]) if report else None,'lists':s.records(c,owner,'scan_watchlists')}
             if route=='scan_job': return scanning.status(owner,text(d.get('id'),64))
             if route=='strategy_guide':
@@ -396,9 +396,9 @@ class Web(BaseHTTPRequestHandler):
             if not 1<=len(bars)<=25000 or bars[-1]['date']>s.day(): raise ValueError('Import 1–25,000 historical daily candles, no future dates')
             return s.put(c,owner,'history',dict(bars=bars,source='Imported CSV',updated=s.now()),sym)
         if route=='scan':
-            strategy=text(d.get('strategy'),50); asof=iso(d.get('date') or s.day())
+            strategy=text(d.get('strategy'),50); today=scanning.exchange_now().date().isoformat(); asof=iso(d.get('date') or today)
             if strategy and strategy not in r.MIN_BARS: raise ValueError('Choose an automated candidate screen')
-            if asof>s.day(): raise ValueError('Scan dates cannot be in the future')
+            if asof>today: raise ValueError('Scan dates cannot be in the future in New York')
             universe=d.get('universe') or ('custom' if d.get('symbols') else 'auto')
             if universe not in ('auto','sp500','us','watchlist','imported','custom') and not (isinstance(universe,str) and universe.startswith('saved:') and s.get(c,owner,'scan_watchlists',universe[6:])): raise ValueError('Invalid scan universe')
             keys=list(dict.fromkeys(symbol(x) for x in re.split(r'[\s,]+',str(d.get('symbols','')).strip()) if x)) if universe=='custom' else []

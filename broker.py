@@ -32,6 +32,25 @@ def connection_problem(error):
     return f'API connection failed ({type(error).__name__})'
 
 
+class HistoryError(ValueError):
+    def __init__(self, message, *, retryable=False, pacing=False):
+        super().__init__(message)
+        self.retryable, self.pacing = retryable, pacing
+
+
+def history_error(code, message):
+    details = message.lower()  # Code 162 serves several unrelated error types.
+    if 'pacing' in details or code == 420:
+        return HistoryError('IBKR throttled the historical request', retryable=True, pacing=True)
+    if code in (354, 10089, 10167, 10186) or any(w in details for w in ('permission', 'subscription', 'not subscribed')):
+        return HistoryError('IBKR market-data permission or subscription is missing')
+    if code == 200:
+        return HistoryError('IBKR could not resolve the stock contract')
+    if code == 165 or 'no data' in details:
+        return HistoryError('IBKR has no bars for the requested interval')
+    return HistoryError(f'IBKR history request failed (code {code})', retryable=code not in (321, 322, 336, 337, 10314))
+
+
 class MarketGateway:
     def __init__(self):
         self.enabled=os.getenv('TRADER_IB_ENABLED','0')=='1'
@@ -63,6 +82,7 @@ class MarketGateway:
         self.loop=asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
         self.ib=IB()
+        self.ib.RaiseRequestErrors=True
         self.wake=asyncio.Event()
         self.ib.disconnectedEvent += self._disconnected
         self.contracts={}; self.metadata={}; self.chains={}; self.streams=OrderedDict()
@@ -154,18 +174,22 @@ class MarketGateway:
         return self.streams[key]
 
     def history(self,symbol,*,duration='2 Y',timeout=9,end=None):
-        if not self.connected: raise ValueError('Connect to IBKR or import OHLCV data first')
+        if not self.connected: raise HistoryError('IBKR disconnected during the scan', retryable=True)
         async def run():
-            from ib_async import Stock
-            # SMART USD stock descriptors are accepted directly for history. Avoid a second
-            # round trip per ticker; use the qualified contract when one is already cached.
+            from ib_async import RequestError, Stock
             stock=self.contracts.get(symbol) or Stock(symbol.replace('.',' '),'SMART','USD')
-            bars=await self.ib.reqHistoricalDataAsync(stock,endDateTime=end or '',durationStr=duration,barSizeSetting='1 day',whatToShow='TRADES',useRTH=True,timeout=max(.1,timeout-.5))
+            try:
+                bars=await self.ib.reqHistoricalDataAsync(stock,endDateTime=end or '',durationStr=duration,barSizeSetting='1 day',whatToShow='TRADES',useRTH=True,timeout=max(.1,timeout-.5))
+            except RequestError as error:
+                raise history_error(error.code,error.message) from error
+            if not bars:  # ib_async cancels timed-out requests and returns no bars.
+                raise HistoryError('IBKR returned no bars or timed out', retryable=True)
             return [dict(date=str(b.date)[:10],open=b.open,high=b.high,low=b.low,close=b.close,volume=float(b.volume)) for b in bars]
         future=asyncio.run_coroutine_threadsafe(run(),self.loop)
         try: return future.result(timeout)
-        except Exception as e:
-            future.cancel(); raise ValueError('IBKR history unavailable for '+symbol) from e
+        except (TimeoutError, OSError) as error:
+            future.cancel()
+            raise HistoryError('IBKR history timed out or disconnected', retryable=True) from error
 
     def chain(self,symbol,expiry,mode='near'):
         key=(symbol,expiry,mode)
