@@ -367,7 +367,7 @@ class ApiTests(unittest.TestCase):
                     with lock: self.active-=1
         history=History()
         with s.db() as c: s.put(c,'speed','history',dict(bars=bars,source='IBKR daily history'),'AAA')
-        with patch.multiple(scanning,SAVE_RESERVE=.1,REQUESTS_PER_SECOND=1000,NEXT_REQUEST=0):
+        with patch.multiple(scanning,REQUESTS_PER_SECOND=1000,NEXT_REQUEST=0):
             first=self.run_direct_scan('speed',history,['AAA','BBB','CCC'])
             self.assertEqual(first['fetched'],3)
             self.assertEqual(first['incremental'],1)
@@ -379,7 +379,7 @@ class ApiTests(unittest.TestCase):
             self.assertEqual(len(history.calls),3)
         with s.db() as c: self.assertEqual(len(s.cached_broker_history(c,'AAA')['bars']),90)
 
-    def test_scan_deadline_saves_completed_tickers(self):
+    def test_scan_continues_past_target_without_dropping_tickers(self):
         bars=[dict(date=(date(2026,1,1)+timedelta(days=i)).isoformat(),open=100,high=105,low=95,close=101,volume=250000) for i in range(90)]
         class SlowHistory:
             connected=True
@@ -387,12 +387,13 @@ class ApiTests(unittest.TestCase):
                 if key=='SLOW': time.sleep(.6)
                 return bars
         start=time.monotonic()
-        with patch.multiple(scanning,SAVE_RESERVE=.05,REQUESTS_PER_SECOND=1000,NEXT_REQUEST=0):
+        with patch.multiple(scanning,REQUESTS_PER_SECOND=1000,NEXT_REQUEST=0):
             report=self.run_direct_scan('deadline',SlowHistory(),['FAST','SLOW'],budget=.25)
-        self.assertLess(time.monotonic()-start,.5)
-        self.assertTrue(report['time_limit'])
-        self.assertEqual(report['unfinished'],['SLOW'])
-        self.assertEqual(report['checked'],1)
+        self.assertGreaterEqual(time.monotonic()-start,.6)
+        self.assertFalse(report['time_limit'])
+        self.assertTrue(report['target_exceeded'])
+        self.assertEqual(report['unfinished'],[])
+        self.assertEqual(report['checked'],2)
         with s.db() as c:
             self.assertIsNotNone(s.cached_broker_history(c,'FAST'))
             self.assertIsNotNone(s.get(c,'deadline','scan_runs',report['id']))
@@ -414,7 +415,7 @@ class ApiTests(unittest.TestCase):
             evaluated.set()
             return original(data,*args)
         market=Market()
-        with patch.object(r,'grade_matches',side_effect=measure), patch.multiple(scanning,SAVE_RESERVE=.05,NEXT_REQUEST=0):
+        with patch.object(r,'grade_matches',side_effect=measure), patch.multiple(scanning,NEXT_REQUEST=0):
             first=self.run_direct_scan('pipeline',market,['COLD','WARM'])
             self.assertEqual((first['cached'],first['fetched']), (1,1))
         with s.db() as db:
@@ -423,7 +424,7 @@ class ApiTests(unittest.TestCase):
             priv=[{**bars[-1],'close':102}]
             s.put(db,'another','history',dict(bars=priv,source='Imported CSV'),'COLD')
             self.assertEqual(s.market_history(db,'another','COLD')['bars'],priv)
-        with patch.multiple(scanning,SAVE_RESERVE=.05,NEXT_REQUEST=0):
+        with patch.multiple(scanning,NEXT_REQUEST=0):
             second=self.run_direct_scan('third',market,['COLD'])
         self.assertEqual((market.calls,second['broker_cache_reused']),(['COLD'],1))
 
@@ -467,6 +468,40 @@ class ApiTests(unittest.TestCase):
         self.assertEqual([l['status'] for l in result['legs']],['Assign','Open'])
         self.assertEqual(result['events'][0]['shares'],-100)
         self.assertEqual(result['events'][0]['effective'],near)
+
+    def test_github_shared_history_and_course_round_trip_between_installations(self):
+        import base64
+        from cryptography.fernet import Fernet
+        class Remote:
+            files={}; blobs={}
+            def __init__(self,token): pass
+            def request(self,method,path,body=None,missing=False):
+                path=path.split('?')[0]
+                if method=='GET': return self.files.get(path)
+                old=self.files.get(path,{}).get('sha')
+                if old!=body.get('sha'): raise AssertionError('Revision mismatch')
+                sha=str(len(self.blobs)+1)
+                self.blobs[sha]=base64.b64decode(body['content']); self.files[path]={'sha':sha}
+            def read(self,entry): return self.blobs[entry['sha']]
+        config={'key':Fernet.generate_key().decode(),'token':'test'}
+        bar=dict(date='2026-01-02',open=100,high=101,low=99,close=100,volume=15)
+        with tempfile.TemporaryDirectory(dir=s.ROOT/'tests') as a, tempfile.TemporaryDirectory(dir=s.ROOT/'tests') as b, patch.object(gh,'config',return_value=config), patch.object(gh,'GitHub',Remote):
+            with patch.object(s,'DATA',Path(a)):
+                s.init()
+                with s.db() as db:
+                    s.put_broker_history(db,'SHARED',dict(updated='2026-01-03',bars=[bar],source='IBKR daily history'))
+                    s.put(db,'owner','history',dict(bars=[bar],source='Imported CSV'),'PRIVATE')
+                self.assertEqual(gh.sync_history(app.candles,True)['published'],1)
+                gh.sync_course(gh.COURSE_FILES[0],'Course notes for this test only')
+            self.assertTrue(all(b'Course notes' not in blob for blob in Remote.blobs.values()))
+            with patch.object(s,'DATA',Path(b)):
+                s.init()
+                self.assertEqual(gh.sync_history(app.candles,False)['imported'],1)
+                self.assertEqual(gh.sync_history(app.candles,True)['published'],0)
+                self.assertEqual(gh.sync_course(gh.COURSE_FILES[0]),'Course notes for this test only')
+                with s.db() as db:
+                    self.assertEqual(s.market_history(db,'another','SHARED')['bars'],[bar])
+                    self.assertIsNone(s.market_history(db,'another','PRIVATE'))
 
     def test_encrypted_github_setup_sync_and_restore(self):
         class FakeGitHub:

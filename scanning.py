@@ -1,4 +1,4 @@
-"""Bounded background scanner. Every report records attempted and missing coverage."""
+"""Paced background scanner. Time targets are not cancellation deadlines."""
 from collections import defaultdict, deque
 from bisect import bisect_right
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -15,16 +15,15 @@ import universes
 LOCK=threading.Lock()
 JOBS={}
 WORKERS=ThreadPoolExecutor(max_workers=2,thread_name_prefix='scan')
-HISTORY_WORKERS=24
+HISTORY_WORKERS=32
 HISTORY=ThreadPoolExecutor(max_workers=HISTORY_WORKERS,thread_name_prefix='ib-history')
-# Shared across workspaces. IBKR can still throttle on load; never keep a scan open for it.
+# Shared across workspaces. Keep individual calls bounded even on a slow feed.
 PACE_LOCK=threading.Lock()
 INFLIGHT_LOCK=threading.RLock()
 INFLIGHT={}
 NEXT_REQUEST=0.0
-REQUESTS_PER_SECOND=10
+REQUESTS_PER_SECOND=12
 SCAN_SECONDS=600
-SAVE_RESERVE=15
 try:
     EXCHANGE=ZoneInfo('America/New_York')
 except ZoneInfoNotFoundError:
@@ -82,31 +81,28 @@ def merge_bars(old,new):
     return [rows[k] for k in sorted(rows)]
 
 
-def paced_history(broker,key,duration,deadline,end):
+def paced_history(broker,key,duration,end):
     global NEXT_REQUEST
     with PACE_LOCK:
         now=time.monotonic(); slot=max(now,NEXT_REQUEST)
-        if slot>=deadline: return None
         NEXT_REQUEST=slot+1/REQUESTS_PER_SECOND
     if slot>now: time.sleep(slot-now)
-    remaining=deadline-time.monotonic()
-    if remaining<=0 or not broker.connected: return None
-    return broker.history(key,duration=duration,timeout=min(9,remaining),end=end)
+    if not broker.connected: return None
+    return broker.history(key,duration=duration,timeout=9,end=end)
 
 
 
-def submit_history(broker,symbol,duration,cutoff,end):
+def submit_history(broker,symbol,duration,end):
     """Coalesce identical in-flight IBKR reads across workspaces."""
     key=(id(broker),symbol,duration,end)
     with INFLIGHT_LOCK:
         existing=INFLIGHT.get(key)
-        # Do not reuse a task whose original scan is about to time out.
-        if existing and existing[1]-time.monotonic()>10: return existing[0]
-        task=HISTORY.submit(paced_history,broker,symbol,duration,cutoff,end)
-        INFLIGHT[key]=(task,cutoff)
+        if existing: return existing
+        task=HISTORY.submit(paced_history,broker,symbol,duration,end)
+        INFLIGHT[key]=task
         def forget(done):
             with INFLIGHT_LOCK:
-                if INFLIGHT.get(key,(None,))[0] is done: INFLIGHT.pop(key,None)
+                if INFLIGHT.get(key) is done: INFLIGHT.pop(key,None)
         task.add_done_callback(forget)
         return task
 
@@ -139,7 +135,7 @@ def start(owner,work):
 
 
 def run(owner,request,id,update,broker,validate,signal,deadline):
-    started=time.monotonic(); cutoff=deadline-SAVE_RESERVE
+    started=time.monotonic()
     kind=request['universe']; strat=request['strategy']; asof=request['date']
     profiles=[strat] if strat else list(r.MIN_BARS)
     grade=request.get('grade',1); output=request.get('output','entries'); eligible_only=output=='eligible'
@@ -176,7 +172,7 @@ def run(owner,request,id,update,broker,validate,signal,deadline):
     benchmark_job=None; deferred=deque()
     if (not eligible_only and grade>=3 and {'cap','smr','bmr'}.intersection(profiles)
             and (len(benchmark)<34 or benchmark[-1]['date']!=target.isoformat()) and request['fetch'] and broker.connected):
-        benchmark_job=submit_history(broker,'SPY','5 M',cutoff,end)
+        benchmark_job=submit_history(broker,'SPY','5 M',end)
     market=r.regime(benchmark)
     member_keys=set().union(*membership.values()); index=membership.get('sp500',set())
     # Warm the index first when scanning several universes, then continue through
@@ -185,18 +181,25 @@ def run(owner,request,id,update,broker,validate,signal,deadline):
     matches=[]; eligible=defaultdict(list); missing=[]; older=[]; checked=0; fetch_fail=0
     insufficient=defaultdict(int); context=defaultdict(int); matched=defaultdict(list); quality_rejected=[]; quality_unavailable=[]
     done=0; fetched=0; cached=0; refresh=0; pending={}; ready=deque(); updates={}; reused_shared=0; last_progress=0
+    preview=deque(maxlen=12)
+    history_requested=0
     def progress(message):
         nonlocal last_progress
         now=time.monotonic()
         if now-last_progress<.2 and not message.startswith('Saving'): return
         last_progress=now
+        elapsed=now-started
+        eta=None
+        if history_requested and elapsed>=5 and fetched+fetch_fail:
+            eta=round((len(ready)+len(pending))*max(1/REQUESTS_PER_SECOND,elapsed/(fetched+fetch_fail)))
         update(total=len(keys),done=done,checked=checked,match_count=sum(map(len,matched.values())),fetched=fetched,cached=cached,
-               pending=len(pending),message=message)
+               pending=len(pending),elapsed_seconds=round(elapsed,1),target_exceeded=now>=deadline,
+               remaining=len(keys)-done,estimated_download_seconds=eta,candidates=list(preview),message=message)
     def evaluate(key,bars,source,applicable):
         nonlocal checked,done
         if benchmark_job is not None and {'cap','smr','bmr'}.intersection(applicable) and bars and bars[-1]['date']>=target.isoformat():
             deferred.append((key,bars,source,applicable)); return
-        bars=covered_tail(bars,target.isoformat())
+        bars=covered_tail(bars,target.isoformat(),max(planned(k) for k in applicable))
         done+=1
         if bars and bars[-1]['date']!=target.isoformat():
             older.append(key); return
@@ -222,6 +225,7 @@ def run(owner,request,id,update,broker,validate,signal,deadline):
             if not all(e['passed'] for e in evidence): continue
             scan=dict(grade=active_grade(k),evidence=evidence,ruleset=r.RULESET,variant=cap_variant if k=='cap' else 'daily',quality=metrics)
             matched[k].append(dict(symbol=key,side=d,date=bars[-1]['date'],scan=scan,rule=rule))
+            preview.appendleft(dict(symbol=key,strategy=k,side=d,date=bars[-1]['date']))
             if output=='entries':
                 matches.append((key,k,d,bars[-1]['date'],bars[-1]['close'],rule,source,market,scan))
     def flush():
@@ -239,7 +243,7 @@ def run(owner,request,id,update,broker,validate,signal,deadline):
     next_key=0; unfinished=[]
     progress('Pipelining cached checks and IBKR downloads…')
     with s.db() as reader:
-        while (next_key<len(keys) or ready or pending or deferred) and time.monotonic()<cutoff:
+        while next_key<len(keys) or ready or pending or deferred:
             if benchmark_job is not None and benchmark_job.done():
                 try:
                     result=benchmark_job.result()
@@ -257,7 +261,7 @@ def run(owner,request,id,update,broker,validate,signal,deadline):
             # Keep reading/evaluating cache while I/O runs, and hand off cold
             # symbols immediately without waiting for the cache pass to finish.
             for _ in range(32):
-                if next_key>=len(keys) or time.monotonic()>=cutoff: break
+                if next_key>=len(keys): break
                 key=keys[next_key]; next_key+=1
                 applicable=[k for k in profiles if key in membership[modes[k]]]
                 item=s.market_history(reader,owner,key)
@@ -268,21 +272,22 @@ def run(owner,request,id,update,broker,validate,signal,deadline):
                 pull=not item or (source=='IBKR daily history' and (not prior or prior[-1]['date']<target.isoformat() or len(prior)<need) and attempted<need)
                 if request['fetch'] and broker.connected and pull:
                     duration,incremental=history_request(bars,target,need)
+                    history_requested+=1
                     ready.append((key,item,applicable,incremental,need,duration))
                     if len(pending)<HISTORY_WORKERS:
                         cold=ready.popleft(); sym,_,_,_,_,duration=cold
-                        pending[submit_history(broker,sym,duration,cutoff,end)]=cold
+                        pending[submit_history(broker,sym,duration,end)]=cold
                 else:
                     if bars: cached+=1
                     if source=='IBKR daily history': reused_shared+=1
                     evaluate(key,bars,source,applicable)
-            while ready and len(pending)<HISTORY_WORKERS and broker.connected and time.monotonic()<cutoff:
+            while ready and len(pending)<HISTORY_WORKERS and broker.connected:
                 cold=ready.popleft(); sym,_,_,_,_,duration=cold
-                pending[submit_history(broker,sym,duration,cutoff,end)]=cold
+                pending[submit_history(broker,sym,duration,end)]=cold
             waiting=set(pending)
             if benchmark_job is not None: waiting.add(benchmark_job)
             if waiting and next_key>=len(keys) and (not deferred or benchmark_job is not None):
-                wait(waiting,timeout=min(.2,max(0,cutoff-time.monotonic())),return_when=FIRST_COMPLETED)
+                wait(waiting,timeout=.2,return_when=FIRST_COMPLETED)
             for task in [f for f in pending if f.done()]:
                 key,item,applicable,incremental,need,_=pending.pop(task)
                 old=item['bars'] if item else []
@@ -299,8 +304,7 @@ def run(owner,request,id,update,broker,validate,signal,deadline):
                     staged=updates.get(key,{})
                     updates[key]=dict(bars=merge_bars(staged.get('bars',[]),bars),source='IBKR daily history',updated=s.now(),scan_attempts=dict(list(attempts.items())[-30:]))
                     fetched+=1; refresh+=incremental
-                    if time.monotonic()>=cutoff: unfinished.append(key)
-                    else: evaluate(key,bars,'IBKR daily history',applicable)
+                    evaluate(key,bars,'IBKR daily history',applicable)
                 else:
                     fetch_fail+=1; (older if old else missing).append(key); done+=1
             if len(updates)>=32: flush()
@@ -313,12 +317,12 @@ def run(owner,request,id,update,broker,validate,signal,deadline):
     # Another workspace may still be waiting on the same bounded broker reads.
     progress('Saving completed results…')
     flush()
-    limited=time.monotonic()>=cutoff and bool(unfinished)
+    exceeded=time.monotonic()>=deadline
     with s.db() as c:
         c.execute('BEGIN IMMEDIATE')
         signals=[signal(c,owner,*row) for row in matches]
-        report=s.put(c,owner,'scan_runs',dict(as_of=asof,universe=kind,sources=labels,stale_universes=stale_universe,strategy=strat or 'all',requested=len(keys),checked=checked,matches=sum(map(len,matched.values())),matched=dict(matched),grade=grade,grades={k:active_grade(k) for k in profiles},output=output,cap_variant=cap_variant,ruleset=r.RULESET,history_bars={k:planned(k) for k in profiles},quality_policy=quality,quality_rejected=len(quality_rejected),quality_unavailable=len(quality_unavailable),insufficient_profiles=dict(insufficient),missing_context=dict(context),missing=missing,older=older,broker_failures=fetch_fail,eligible={k:sorted(eligible[k],key=lambda x:x['symbol']) for k in profiles},signal_ids=[t['id'] for t in signals],created=s.now(),time_limit=limited,unfinished=sorted(unfinished),fetched=fetched,cached=cached,broker_cache_reused=reused_shared,incremental=refresh,elapsed_seconds=round(time.monotonic()-started,1)),id)
+        report=s.put(c,owner,'scan_runs',dict(as_of=asof,universe=kind,sources=labels,stale_universes=stale_universe,strategy=strat or 'all',requested=len(keys),checked=checked,matches=sum(map(len,matched.values())),matched=dict(matched),grade=grade,grades={k:active_grade(k) for k in profiles},output=output,cap_variant=cap_variant,ruleset=r.RULESET,history_bars={k:planned(k) for k in profiles},quality_policy=quality,quality_rejected=len(quality_rejected),quality_unavailable=len(quality_unavailable),insufficient_profiles=dict(insufficient),missing_context=dict(context),missing=missing,older=older,broker_failures=fetch_fail,eligible={k:sorted(eligible[k],key=lambda x:x['symbol']) for k in profiles},signal_ids=[t['id'] for t in signals],created=s.now(),time_limit=False,target_exceeded=exceeded,unfinished=sorted(unfinished),fetched=fetched,cached=cached,broker_cache_reused=reused_shared,incremental=refresh,elapsed_seconds=round(time.monotonic()-started,1)),id)
         if output!='entries' and (eligible if eligible_only else matched):
             saved=save_watchlist(c,owner,report,request.get('watchlist_name') or f"{strat or 'All strategies'} · {asof}",'eligible' if eligible_only else 'matched')
             report=s.put(c,owner,'scan_runs',{**report,'watchlist_id':saved['id']},id)
-    update(state='done',report=report,message='Time limit reached; partial results saved.' if limited else 'Scan complete.')
+    update(state='done',report=report,message='Scan finished; see data coverage.' if unfinished or missing or older else 'Scan complete.')

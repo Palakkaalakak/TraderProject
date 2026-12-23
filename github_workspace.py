@@ -1,5 +1,8 @@
 """TraderProject-only GitHub setup and explicit encrypted backup/restore."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import zlib
 import json
 import os
 import re
@@ -149,3 +152,89 @@ def sync(c):
             return {'message':'GitHub backup is already up to date.'}
         sha=gh.write(pack(data,local['key']),local['sha']); save_config({**local,'sha':sha})
         return {'message':'Encrypted workspace backup saved to GitHub.'}
+
+
+SHARED='backups/trader/shared-v1'
+COURSE_FILES=('STOCK_TRADING_MASTER_DOCUMENT.md','PAM_MASTER_DOCUMENT.md','OPTIONS_MASTER_DOCUMENT.md')
+SHARED_LOCK=threading.Lock()
+
+
+def shared_download(gh,path,key):
+    entry=gh.request('GET',f'/contents/{path}?ref=main',missing=True)
+    if not entry: return None,None
+    from cryptography.fernet import InvalidToken
+    try:
+        decoded=zlib.decompressobj()
+        raw=decoded.decompress(cipher(key).decrypt(gh.read(entry)),64*1024*1024)
+        if not decoded.eof: raise ValueError('Incomplete or oversized shared file')
+        return json.loads(raw),entry['sha']
+    except (InvalidToken,zlib.error,ValueError,UnicodeError):
+        raise ValueError('Shared files could not be opened with this installation’s recovery key.') from None
+
+
+def shared_upload(gh,path,key,data,sha):
+    raw=json.dumps(data,separators=(',',':'),allow_nan=False,ensure_ascii=False).encode()
+    blob=cipher(key).encrypt(zlib.compress(raw,level=4))
+    if len(blob)>MAX_BYTES: raise ValueError('Shared file exceeds the GitHub sync size limit.')
+    body=dict(branch='main',message='Sync encrypted TraderLab shared data',content=base64.b64encode(blob).decode())
+    if sha: body['sha']=sha
+    gh.request('PUT',f'/contents/{path}',body)
+
+
+def combine_history(old,new):
+    # Later provider observations win on overlap, while any older dates unique
+    # to another installation are retained. Never transfer workspace metadata.
+    older,newer=sorted((old or {},new or {}),key=lambda row:row.get('updated',''))
+    rows={b['date']:b for record in (older,newer) for b in record.get('bars',[])}
+    return dict(updated=newer.get('updated',''),bars=[rows[day] for day in sorted(rows)])
+
+
+def sync_history(validate,publish):
+    local=config()
+    if not local: raise ValueError('Link this installation to the GitHub workspace first.')
+    with SHARED_LOCK:
+        gh=GitHub(local['token']); key=local['key']; split={f'{i:x}':{} for i in range(16)}
+        with s.db() as c:
+            for sym,raw in c.execute('SELECT symbol,body FROM broker_history'):
+                split[hashlib.sha256(sym.encode()).hexdigest()[0]][sym]=combine_history(None,json.loads(raw))
+        def pull(shard):
+            return shared_download(gh,f'{SHARED}/ohlcv-{shard}.fernet',key)
+        changed=0; imported=0
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            downloads=pool.map(pull,split)
+            for shard,(remote,sha) in zip(split,downloads):
+                remote={} if remote is None else remote
+                if not isinstance(remote,dict): raise ValueError('Invalid shared history shard.')
+                for sym,record in remote.items():
+                    if (not re.fullmatch(r'[A-Z][A-Z0-9.-]{0,11}',sym) or hashlib.sha256(sym.encode()).hexdigest()[0]!=shard
+                            or not isinstance(record,dict) or not isinstance(record.get('updated'),str)):
+                        raise ValueError('Invalid shared history record.')
+                    record['bars']=validate(record['bars'])
+                merged={sym:combine_history(remote.get(sym),split[shard].get(sym)) for sym in remote.keys()|split[shard].keys()}
+                with s.db() as c:
+                    c.execute('BEGIN IMMEDIATE')
+                    for sym,record in remote.items():
+                        current=s.cached_broker_history(c,sym) or {}
+                        combined=combine_history(current,record)
+                        if combined!=combine_history(None,current):
+                            s.put_broker_history(c,sym,{**current,**combined,'source':'IBKR daily history'})
+                            imported+=1
+                if publish and merged!=remote:
+                    shared_upload(gh,f'{SHARED}/ohlcv-{shard}.fernet',key,merged,sha)
+                    changed+=1
+        return {'message':f'Shared history sync: {imported} local symbols updated, {changed} GitHub shards updated.', 'imported':imported,'published':changed}
+
+
+def sync_course(filename,content=None):
+    if filename not in COURSE_FILES: raise ValueError('Choose one of the three master documents.')
+    local=config()
+    if not local: raise ValueError('Link this installation to the GitHub workspace first.')
+    path=f'{SHARED}/courses/{filename}.fernet'
+    with SHARED_LOCK:
+        gh=GitHub(local['token']); key=local['key']; remote,sha=shared_download(gh,path,key)
+        if content is None:
+            if not remote or not isinstance(remote.get('text'),str): raise LookupError('This document has not been uploaded.')
+            return remote['text']
+        if not isinstance(content,str) or not content.strip() or len(content.encode())>4_000_000: raise ValueError('Select a UTF-8 master document under 4 MB.')
+        if remote!={'text':content}: shared_upload(gh,path,key,{'text':content},sha)
+        return {'message':f'{filename} saved to GitHub, encrypted.'}

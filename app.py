@@ -333,6 +333,10 @@ class Web(BaseHTTPRequestHandler):
                 for t in positions:
                     sectors[t['sector']]+=t['entry']*t['qty']; sym=t['symbol']; bars,_=history(c,owner,sym); series[sym]={b['date']:b['close']/a['close']-1 for a,b in zip(bars[-61:],bars[-60:])} if len(bars)>=61 else {b['date']:b['close']/a['close']-1 for a,b in zip(bars,bars[1:])}
                 return dict(positions=positions,sectors=sectors,correlation=r.portfolio_correlations(series))
+            if route=='shared-course':
+                if not admin or not self.local_setup(): raise PermissionError('Use the local administrator session.')
+                filename=text(d.get('name'),64)
+                return gh.sync_course(filename).encode('utf-8'),'text/plain; charset=utf-8',None,filename
             if route=='broker_status': return BROKER.info()
             if route=='health':
                 histories=s.records(c,owner,'history'); private={h['id'] for h in histories}
@@ -354,6 +358,10 @@ class Web(BaseHTTPRequestHandler):
                 writer.writerows({k:safe(v) for k,v in row.items()} for row in rows)
                 return stream.getvalue().encode('utf-8-sig'),'text/csv; charset=utf-8',None,kind+'.csv'
             raise LookupError('Page not found')
+        if route in ('shared-history','shared-course'):
+            if not admin or not self.local_setup(): raise PermissionError('Use the local administrator session to sync.')
+            if route=='shared-history': return gh.sync_history(candles,d.get('publish') is True)
+            return gh.sync_course(text(d.get('name'),64),d.get('content',''))
         if route=='github-sync':
             if not admin or not self.local_setup(): raise PermissionError('Use the local administrator session to sync.')
             return gh.sync(c)

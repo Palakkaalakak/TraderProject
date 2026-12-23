@@ -61,6 +61,17 @@ def force_mothers(extreme,opposite,close,d):
             and min(d*z for z in extreme[-(i-1):])<d*extreme[-1-i]<=d*close]
 
 
+def sma_slope(values, period, count):
+    # Slope of equal-length moving averages; one rolling sum rather than
+    # rebuilding each 200-observation window for every watchlist ticker.
+    start=len(values)-period-count+1
+    total=math.fsum(values[start:start+period]); means=[total/period]
+    for i in range(start+period,len(values)):
+        total+=values[i]-values[i-period]
+        means.append(total/period)
+    return slope(means)
+
+
 def scans(bars, profiles=None):
     if len(bars)<50: return []
     profiles=set(MIN_BARS if profiles is None else profiles)
@@ -113,8 +124,8 @@ def scans(bars, profiles=None):
         if (all(any(williams(bars,n-1-i,length)<-80 for i in (0,1)) for length in (10,260))
                 and c[-2]<o[-2] and p>h[-2] and p>o[-1]>c[-2] and l[-2]<l[-121]):
             add('cap','Long','Thinkorswim: two-bar oversold windows + reversal / 120-bar comparison')
-    if 'base' in profiles and n>=365 and p>a(50)>a(150)>a(200) and slope([mean(c[i-200:i]) for i in range(n-104,n+1)])>0 and p>=max(h[-365:])*.75 and p>=min(l[-365:])*1.3: add('base','Long','TC2000 365-bar trend template')
-    if 'explosive' in profiles and n>=209 and p>5 and mean(v[-20:])>250000 and slope(ema(v,50)[-10:])<0 and p>a(50)>a(200) and slope([mean(c[i-200:i]) for i in range(n-9,n+1)])>0 and max(h[-40:])>1.9*min(l[-40:]) and p/c[-61]>1.5 and slope(ema(tr,14)[-10:])<0: add('explosive','Long','TC2000 momentum and volatility contraction')
+    if 'base' in profiles and n>=365 and p>a(50)>a(150)>a(200) and sma_slope(c,200,105)>0 and p>=max(h[-365:])*.75 and p>=min(l[-365:])*1.3: add('base','Long','TC2000 365-bar trend template')
+    if 'explosive' in profiles and n>=209 and p>5 and mean(v[-20:])>250000 and slope(ema(v,50)[-10:])<0 and p>a(50)>a(200) and sma_slope(c,200,10)>0 and max(h[-40:])>1.9*min(l[-40:]) and p/c[-61]>1.5 and slope(ema(tr,14)[-10:])<0: add('explosive','Long','TC2000 momentum and volatility contraction')
     return found
 
 def excursions(bars, entry, side, start, end, follow=5, exit_price=None):
