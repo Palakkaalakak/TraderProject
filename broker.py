@@ -17,6 +17,7 @@ def clean(x):
 DEFAULT_PORTS=(4002,4001,7497,7496)
 RETRY_SECONDS=2
 CONNECT_TIMEOUT=3
+HISTORY_REPLY_TIMEOUT=150  # Per HMDS request, never a scan deadline.
 
 
 def configured_ports(value):
@@ -45,9 +46,9 @@ def daily_history_duration(days):
 
 
 class HistoryError(ValueError):
-    def __init__(self, message, *, retryable=False, pacing=False, code=None, detail=None):
+    def __init__(self, message, *, retryable=False, pacing=False, timed_out=False, code=None, detail=None):
         super().__init__(message)
-        self.retryable, self.pacing = retryable, pacing
+        self.retryable, self.pacing, self.timed_out = retryable, pacing, timed_out
         self.code, self.detail = code, detail
 
 
@@ -71,6 +72,8 @@ def history_error(code, message):
         return result('IBKR market-data permission or subscription is missing')
     if code == 200:
         return result('IBKR could not resolve the stock contract')
+    if code == 366 or 'query cancelled' in details or 'query canceled' in details:
+        return result('IBKR historical request was cancelled; retrying may recover it', retryable=True)
     if code in (165, 166) or 'no data' in details:
         return result('IBKR has no bars for the requested interval')
     if code in (321, 336, 337, 343, 10314) or 'must be made in years' in details:
@@ -206,25 +209,29 @@ class MarketGateway:
         self.streams.move_to_end(key)
         return self.streams[key]
 
-    def history(self,symbol,*,duration='2 Y',timeout=9,end=None):
+    def history(self,symbol,*,duration='2 Y',timeout=HISTORY_REPLY_TIMEOUT,end=None):
         check_daily_duration(duration)
         if not self.connected: raise HistoryError('IBKR disconnected during the scan', retryable=True)
         async def run():
             from ib_async import RequestError, Stock
             stock=self.contracts.get(symbol) or Stock(symbol.replace('.',' '),'SMART','USD')
+            started = self.loop.time()
             try:
                 bars=await self.ib.reqHistoricalDataAsync(stock,endDateTime=end or '',durationStr=duration,
-                    barSizeSetting='1 day',whatToShow='TRADES',useRTH=True,formatDate=1,keepUpToDate=False,timeout=max(.1,timeout-.5))
+                    barSizeSetting='1 day',whatToShow='TRADES',useRTH=True,formatDate=1,keepUpToDate=False,timeout=timeout)
             except RequestError as error:
                 raise history_error(error.code,error.message) from error
-            if not bars:  # ib_async cancels timed-out requests and returns no bars.
-                raise HistoryError('IBKR returned no bars or timed out', retryable=True)
+            # ib_async clears and cancels timed-out reads; an immediate empty reply is different.
+            if not bars and self.loop.time()-started >= timeout:
+                raise HistoryError(f'IBKR did not complete the historical request within {timeout:g}s',
+                                   retryable=True,timed_out=True)
             return [dict(date=daily_bar_date(b.date),open=b.open,high=b.high,low=b.low,close=b.close,volume=b.volume) for b in bars]
         future=asyncio.run_coroutine_threadsafe(run(),self.loop)
-        try: return future.result(timeout)
-        except (TimeoutError, OSError) as error:
-            future.cancel()
-            raise HistoryError('IBKR history timed out or disconnected', retryable=True) from error
+        # Let the IB event loop own the request lifetime and cleanup. No second
+        # timer in this thread that can cancel a healthy, still-pending read.
+        try: return future.result()
+        except OSError as error:
+            raise HistoryError('IBKR history disconnected', retryable=True) from error
 
     def chain(self,symbol,expiry,mode='near'):
         key=(symbol,expiry,mode)

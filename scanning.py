@@ -5,12 +5,14 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from functools import lru_cache
-from dataclasses import dataclass
+from weakref import WeakKeyDictionary
+from heapq import heappop, heappush
+from dataclasses import dataclass, field
 import secrets
 import threading
 import time
 
-from broker import HistoryError, daily_history_duration
+from broker import HISTORY_REPLY_TIMEOUT, HistoryError, daily_history_duration
 import research as r
 import storage as s
 import universes
@@ -18,18 +20,21 @@ import universes
 LOCK=threading.Lock()
 JOBS={}
 WORKERS=ThreadPoolExecutor(max_workers=2,thread_name_prefix='scan')
-HISTORY_WORKERS=32
-HISTORY=ThreadPoolExecutor(max_workers=HISTORY_WORKERS,thread_name_prefix='ib-history')
-# Shared across workspaces. Keep individual calls bounded even on a slow feed.
-PACE_LOCK=threading.Lock()
-INFLIGHT_LOCK=threading.RLock()
-INFLIGHT={}
-NEXT_REQUEST=0.0
-REQUESTS_PER_SECOND=12
-SCAN_SECONDS=600
-RETRIES = (9, 16, 25, 35)
-RETRY_DELAY = 0.75
-RECONNECT_SECONDS = 15
+HISTORY_MIN = 2
+HISTORY_START = 6
+HISTORY_WORKERS = 16  # Maximum across both scans, not per workspace.
+HISTORY = ThreadPoolExecutor(max_workers=HISTORY_WORKERS, thread_name_prefix='ib-history')
+REQUESTS_PER_SECOND = 8
+HISTORY_START_RATE = 4
+HISTORY_SLOW_SECONDS = 10  # Stop admitting work before any request times out.
+HISTORY_QUICK_SECONDS = 2  # Only ramp up on healthy round trips.
+HISTORY_SPAN_GAP = 45  # Split around long already-cached intervals.
+HISTORY_BACKOFF = 8
+HISTORY_IDENTICAL_DELAY = 15
+SCAN_SECONDS = 600  # Progress indicator only.
+MAX_STALLED_ATTEMPTS = 3
+RETRY_DELAY = 2
+RECONNECT_SECONDS = 90
 SETTLE = timedelta(minutes=15)
 BENCHMARK_BARS = 100  # Fixed EMA/MACD warm-up; independent of cache retention.
 BENCHMARK_RULES = {'cap', 'smr', 'bmr'}
@@ -77,7 +82,13 @@ def session_coverage(bars, sessions):
 
 def history_request(missing, today, padding=2):
     """Request the missing interval, ending at its own last session, not today."""
-    first, last = map(date.fromisoformat, (missing[0], missing[-1]))
+    last = first = date.fromisoformat(missing[-1])
+    # Nearby gaps share a request; don't pull a long, already-covered middle.
+    for day in reversed(missing[:-1]):
+        previous = date.fromisoformat(day)
+        if (first-previous).days > HISTORY_SPAN_GAP:
+            break
+        first = previous
     duration = daily_history_duration((last-first).days+padding)
     if missing[-1] == today:
         end = calendar(last.year//10*10).session_close(last)+SETTLE
@@ -132,39 +143,106 @@ def validate_history(raw, validate, target):
         return [rows[d] for d in sorted(rows)], rejected
 
 
-def paced_history(broker, key, duration, end, timeout):
-    global NEXT_REQUEST
-    while True:
-        with PACE_LOCK:
-            delay = NEXT_REQUEST-time.monotonic()
-            if delay <= 0:
-                NEXT_REQUEST = time.monotonic()+1/REQUESTS_PER_SECOND
-                break
-        time.sleep(delay)
-    if not broker.connected:
-        raise HistoryError('IBKR disconnected during the scan', retryable=True)
-    try:
-        return broker.history(key, duration=duration, timeout=timeout, end=end)
-    except HistoryError as error:
-        if error.pacing:
-            with PACE_LOCK:
-                NEXT_REQUEST = max(NEXT_REQUEST, time.monotonic()+3)
-        raise
+class HistoryDispatch:
+    """One adaptive admission window per Gateway; no worker waits to obtain a slot."""
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.generation = None
+        self.active = {}  # request key -> (future, submitted time)
+        self.symbols = set()  # At most one open historical query per contract.
+        self.next_send = self.paused_until = 0.0
+        self.limit = HISTORY_START
+        self.rate = HISTORY_START_RATE
+        self.good = 0
+        self.draining = False
+
+    def _slowdown(self, now, hard=False):
+        if now >= self.paused_until and (hard or not self.draining):
+            self.limit = max(HISTORY_MIN, self.limit//2 if hard else self.limit-2)
+            self.rate = max(1, self.rate/2 if hard else self.rate-1)
+        self.good = 0
+        self.draining = bool(self.active)
+        if hard:
+            self.paused_until = max(self.paused_until, now+HISTORY_BACKOFF)
+
+    def snapshot(self):
+        with self.lock:
+            now = time.monotonic()
+            oldest = max((now-sent for _, sent in self.active.values()), default=0)
+            return dict(active=len(self.active), limit=self.limit, rate=self.rate,
+                        oldest_seconds=round(oldest, 1), backoff_seconds=round(max(0, self.paused_until-now), 1),
+                        draining=self.draining or oldest >= HISTORY_SLOW_SECONDS)
+
+    def poll_delay(self):
+        with self.lock:
+            if self.draining or len(self.active) >= self.limit:
+                return .15
+            return min(.15, max(.001, max(self.next_send, self.paused_until)-time.monotonic()))
+
+    def busy(self, symbol):
+        with self.lock:
+            return symbol in self.symbols
+
+    def submit(self, broker, symbol, duration, end):
+        """Return a future only after admission, or None while the feed catches up."""
+        key = (symbol, duration, end)
+        with self.lock:
+            if not broker.connected:
+                return None
+            generation = getattr(broker, 'generation', 0)
+            if self.generation != generation:
+                if self.active:
+                    return None
+                self.generation = generation
+                self.limit, self.rate = HISTORY_START, HISTORY_START_RATE
+                self.good, self.draining = 0, False
+                self.next_send = self.paused_until = 0.0
+            if key in self.active:
+                return self.active[key][0]
+            now = time.monotonic()
+            if not self.draining and any(now-sent >= HISTORY_SLOW_SECONDS for _, sent in self.active.values()):
+                self._slowdown(now)
+            if self.draining and self.active:
+                return None  # Stop launching new work; let the old requests finish.
+            self.draining = False
+            if symbol in self.symbols or len(self.active) >= self.limit or now < max(self.next_send, self.paused_until):
+                return None
+            self.next_send = now+1/min(self.rate, REQUESTS_PER_SECOND)
+            task = HISTORY.submit(broker.history, symbol, duration=duration, end=end, timeout=HISTORY_REPLY_TIMEOUT)
+            self.active[key] = task, now
+            self.symbols.add(symbol)
+            task.add_done_callback(lambda done: self._finished(key, done))
+            return task
+
+    def _finished(self, key, task):
+        with self.lock:
+            _, sent = self.active.pop(key)
+            self.symbols.remove(key[0])
+            now = time.monotonic()
+            if task.cancelled():
+                return
+            error = task.exception()
+            pressure = isinstance(error, HistoryError) and (error.pacing or error.timed_out)
+            if pressure or now-sent >= HISTORY_SLOW_SECONDS:
+                self._slowdown(now, hard=pressure)
+            elif error is None and task.result() and now-sent < HISTORY_QUICK_SECONDS and not self.draining and now >= self.paused_until:
+                self.good += 1
+                if self.good >= self.limit:
+                    self.limit = min(HISTORY_WORKERS, self.limit+1)
+                    self.rate = min(REQUESTS_PER_SECOND, self.rate+1)
+                    self.good = 0
 
 
-def submit_history(broker, symbol, duration, end, timeout):
-    """Coalesce identical in-flight IBKR reads across workspaces."""
-    key=(id(broker),symbol,duration,end)
-    with INFLIGHT_LOCK:
-        existing=INFLIGHT.get(key)
-        if existing: return existing
-        task=HISTORY.submit(paced_history,broker,symbol,duration,end,timeout)
-        INFLIGHT[key]=task
-        def forget(done):
-            with INFLIGHT_LOCK:
-                if INFLIGHT.get(key) is done: INFLIGHT.pop(key,None)
-        task.add_done_callback(forget)
-        return task
+DISPATCH_LOCK = threading.Lock()
+DISPATCHERS = WeakKeyDictionary()
+
+
+def history_dispatch(broker):
+    with DISPATCH_LOCK:
+        controller = DISPATCHERS.get(broker)
+        if controller is None:
+            controller = DISPATCHERS[broker] = HistoryDispatch()
+        return controller
 
 
 def status(owner,id):
@@ -201,12 +279,13 @@ class Work:
     bars: list
     source: str
     context: bool = False
-    attempts: int = 0
     stalls: int = 0
-    after: float = 0
     downloaded: bool = False
     incremental: bool = False
     request: dict | None = None
+    last_sent: float = 0
+    padding: int = 2
+    recovered: set = field(default_factory=set)
 
 
 def run(owner, request, id, update, broker, validate, signal, deadline):
@@ -270,12 +349,13 @@ def run(owner, request, id, update, broker, validate, signal, deadline):
     matched, eligible = defaultdict(list), defaultdict(list)
     stats, sources = Counter(), Counter()
     entries, blockers, deferred = [], [], []
-    ready, pending, staged = deque(), {}, {}
+    ready, delayed, pending, staged = deque(), [], {}, {}
+    controller = history_dispatch(broker)
     rejected_parameters = {}  # Reuse an explicit validation rejection for the same parameters in this run.
     scope = dict(universe=kind, sources=labels, history_source=history_source,
                  symbols=keys if kind == 'custom' else None, strategy=strat or 'all')
     preview = deque(maxlen=12)
-    last_progress, offline_since = 0, None
+    last_progress, offline_since, last_flush = 0, None, time.monotonic()
 
     def progress(message, force=False):
         nonlocal last_progress
@@ -284,6 +364,8 @@ def run(owner, request, id, update, broker, validate, signal, deadline):
         last_progress = t
         update(as_of=asof, session=target, scope=scope, total=len(keys), done=stats['done'], checked=stats['checked'],
                fetched=stats['fetched'], cached=stats['cached'], pending=len(pending), candidates=list(preview),
+               history_requests=stats['history_requests'], history_retries=stats['history_retries'],
+               history_timeouts=stats['history_timeouts'], ibkr_download=controller.snapshot(),
                match_count=stats['matches'], elapsed_seconds=round(t-started, 2), target_exceeded=t>=deadline, message=message)
 
     def coverage(work):
@@ -381,6 +463,7 @@ def run(owner, request, id, update, broker, validate, signal, deadline):
             ready.append((work, check))
 
     def flush():
+        nonlocal last_flush
         if not staged: return
         with s.db() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -388,22 +471,39 @@ def run(owner, request, id, update, broker, validate, signal, deadline):
                 stored = s.cached_broker_history(db, key) or {}
                 s.put_broker_history(db, key, dict(source=BROKER_SOURCE, updated=s.now(), bars=merge_bars(stored.get('bars', []), bars)))
         staged.clear()
+        last_flush = time.monotonic()
 
     def dispatch():
+        now = time.monotonic()
+        while delayed and delayed[0][0] <= now:
+            _, _, work, check = heappop(delayed)
+            ready.appendleft((work, check))
+        # One pass is normally enough. A contract already in flight under a
+        # different window shouldn't hold up other contracts in this scan.
         for _ in range(len(ready)):
-            if len(pending) >= HISTORY_WORKERS or not broker.connected: break
-            work, check = ready.popleft()
-            if work.after > time.monotonic():
-                ready.append((work, check)); continue
-            duration, end = history_request(check[-3], today, padding=2+2*work.stalls)
-            work.request = dict(duration=duration, end_utc=end)
+            if not broker.connected: break
+            work, check = ready[0]
+            duration, end = history_request(check[-3], today, padding=work.padding)
+            params = dict(duration=duration, end_utc=end)
             if (error := rejected_parameters.get((duration, end))) is not None:
+                ready.popleft()
+                work.request = params
                 finish(work, check, str(error), dict(code=error.code, detail=error.detail))
                 continue
-            timeout = RETRIES[work.attempts]
-            work.attempts += 1
+            if work.request == params and now-work.last_sent < HISTORY_IDENTICAL_DELAY:
+                ready.popleft()
+                heappush(delayed, (work.last_sent+HISTORY_IDENTICAL_DELAY, work.symbol, work, check))
+                continue
+            task = controller.submit(broker, work.symbol, duration, end)
+            if task is None:
+                if not controller.busy(work.symbol): break
+                ready.rotate(-1)
+                continue
+            ready.popleft()
             stats['history_requests'] += 1
-            pending[submit_history(broker, work.symbol, duration, end, timeout)] = work, check
+            stats['history_retries'] += work.request is not None
+            work.request, work.last_sent = params, now
+            pending[task] = work, check
 
     def collect(future, work, check):
         previous = check[-3]
@@ -412,6 +512,7 @@ def run(owner, request, id, update, broker, validate, signal, deadline):
             raw = future.result() or []
         except HistoryError as error:
             retry, issue = error.retryable, str(error)
+            stats['history_timeouts'] += error.timed_out
             provider_error = dict(code=error.code, detail=error.detail)
             if error.detail and (error.code in (336, 337, 343) or 'must be made in years' in error.detail.lower()):
                 rejected_parameters[(work.request['duration'], work.request['end_utc'])] = error
@@ -428,10 +529,17 @@ def run(owner, request, id, update, broker, validate, signal, deadline):
                 issue = 'IBKR returned stale or truncated history; required sessions are still missing'
             if invalid:
                 issue = 'IBKR returned invalid daily bars and required sessions are still missing'
-        work.stalls = work.stalls+1 if check[-3] == previous else 0
-        if retry and work.attempts < len(RETRIES):
-            work.after = time.monotonic()+(RETRY_DELAY*2**(work.stalls-1) if work.stalls else 0)
-            ready.append((work, check))
+            if check[-3] == previous:
+                work.padding += 2  # Widen only after a no-progress reply, not on a timeout.
+        recovered = set(previous).difference(check[-3], work.recovered)
+        work.recovered.update(recovered)
+        progressed = bool(recovered)
+        work.stalls = 0 if progressed else work.stalls+1
+        if progressed:
+            work.padding = 2
+        if retry and work.stalls < MAX_STALLED_ATTEMPTS:
+            after = time.monotonic()+(RETRY_DELAY*2**(work.stalls-1) if work.stalls else 0)
+            heappush(delayed, (after, work.symbol, work, check))
         else:
             stats['broker_failures'] += 1
             finish(work, check, issue, provider_error)
@@ -445,7 +553,7 @@ def run(owner, request, id, update, broker, validate, signal, deadline):
     if preloaded_spy: accept(ticker('SPY', spy, True))
     next_key = 0
     with s.db() as db:
-        while next_key < len(keys) or ready or pending:
+        while next_key < len(keys) or ready or delayed or pending:
             for _ in range(32):
                 if next_key >= len(keys): break
                 key = keys[next_key]; next_key += 1
@@ -453,18 +561,29 @@ def run(owner, request, id, update, broker, validate, signal, deadline):
                 accept(ticker(key, read_history(db, key)))
                 if len(pending) < HISTORY_WORKERS and broker.connected: dispatch()
             for task in [f for f in pending if f.done()]: collect(task, *pending.pop(task))
-            if len(staged) >= 32: flush()
+            if len(staged) >= 32 or time.monotonic()-last_flush >= 2: flush()
             dispatch()
-            if ready and not broker.connected:
+            if (ready or delayed) and not broker.connected:
                 offline_since = offline_since or time.monotonic()
                 if time.monotonic()-offline_since >= RECONNECT_SECONDS:
+                    while delayed:
+                        _, _, work, check = heappop(delayed)
+                        ready.append((work, check))
                     while ready: finish(*ready.popleft(), 'IB Gateway/TWS did not reconnect; retry when it is online')
             else:
                 offline_since = None
-            progress('Waiting for IBKR to reconnect…' if offline_since else 'Checking exchange sessions and fetching missing bars…')
+            pressure = controller.snapshot() if ready or pending or delayed else {}
+            message = ('Waiting for IBKR to reconnect…' if offline_since else
+                       'IBKR is responding slowly; letting open requests finish…' if pressure.get('draining') else
+                       'Waiting before sending more requests to IBKR…' if pressure.get('backoff_seconds') else
+                       'Checking exchange sessions and fetching missing bars…')
+            progress(message)
             if next_key == len(keys):
-                if pending: wait(pending, timeout=.15, return_when=FIRST_COMPLETED)
-                elif ready: time.sleep(.05 if broker.connected else .2)
+                pause = controller.poll_delay() if ready and broker.connected else .15
+                if delayed:
+                    pause = min(pause, max(.001, delayed[0][0]-time.monotonic()))
+                if pending: wait(pending, timeout=pause, return_when=FIRST_COMPLETED)
+                elif ready or delayed: time.sleep(pause)
     flush()
     elapsed = round(time.monotonic()-started, 2)
     if blockers or stats['checked'] != len(keys):
@@ -473,7 +592,8 @@ def run(owner, request, id, update, broker, validate, signal, deadline):
         common = f' Main blocker: {reasons[0][0]}.' if reasons else ''
         update(state='error', code='coverage_incomplete', checked=stats['checked'], done=stats['done'], total=len(keys),
                blockers=blockers, candidates=[], match_count=0, pending=0, elapsed_seconds=elapsed,
-               history_requests=stats['history_requests'], invalid_ibkr_bars=stats['invalid_ibkr_bars'],
+               history_requests=stats['history_requests'], history_retries=stats['history_retries'],
+               history_timeouts=stats['history_timeouts'], invalid_ibkr_bars=stats['invalid_ibkr_bars'],
                message=f'{stats["checked"]}/{len(keys)} tickers evaluated for {target}; {len(affected)} unresolved.{common} No results saved; valid downloads are retained.')
         return
     progress('Saving verified results…', True)
@@ -489,6 +609,7 @@ def run(owner, request, id, update, broker, validate, signal, deadline):
             eligible={k: sorted(eligible[k], key=lambda x: x['symbol']) for k in profiles}, signal_ids=[t['id'] for t in signals],
             created=s.now(), target_exceeded=time.monotonic()>=deadline, fetched=stats['fetched'], cached=stats['cached'],
             broker_cache_reused=stats['broker_cache_reused'], incremental=stats['incremental'], history_requests=stats['history_requests'],
+            history_retries=stats['history_retries'], history_timeouts=stats['history_timeouts'],
             elapsed_seconds=elapsed), id)
         if output != 'entries' and (eligible if eligible_only else matched):
             saved = save_watchlist(db, owner, report, request.get('watchlist_name') or f'{strat or "All strategies"} · {target}',

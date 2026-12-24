@@ -59,7 +59,31 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
         rows=await asyncio.to_thread(gateway.history,'SPY',duration='2 Y',end='20261224-05:00:00')
         self.assertEqual(rows[0]['date'],'2026-12-23')
         self.assertEqual(calls,[('SPY',dict(endDateTime='20261224-05:00:00',durationStr='2 Y',barSizeSetting='1 day',
-                                           whatToShow='TRADES',useRTH=True,formatDate=1,keepUpToDate=False,timeout=8.5))])
+                                           whatToShow='TRADES',useRTH=True,formatDate=1,keepUpToDate=False,timeout=broker.HISTORY_REPLY_TIMEOUT))])
+
+    async def test_ib_async_waits_for_historical_end_and_owns_wire_cancellation(self):
+        from ib_async import BarData, IB
+        with patch.dict('os.environ',{'TRADER_IB_ENABLED':'0'}):
+            gateway=broker.MarketGateway()
+        gateway.port=4002; gateway.loop=asyncio.get_running_loop(); gateway.contracts={}; gateway.ib=IB()
+        client=gateway.ib.client
+        client._apiReady=True
+
+        def respond(req_id, *args):
+            bar=BarData(date='20261223',open=100,high=105,low=95,close=101,volume=250000)
+            gateway.loop.call_later(.02,gateway.ib.wrapper.historicalData,req_id,bar)
+            gateway.loop.call_later(.11,gateway.ib.wrapper.historicalDataEnd,req_id,'','')
+
+        with patch.object(client,'reqHistoricalData',side_effect=respond) as send, patch.object(client,'cancelHistoricalData') as cancel:
+            rows=await asyncio.to_thread(gateway.history,'GDDY',duration='4 D',end='20261224-05:00:00')
+            self.assertEqual([b['date'] for b in rows],['2026-12-23'])
+            self.assertEqual(send.call_count,1)
+            cancel.assert_not_called()
+            send.side_effect=None  # Simulate a request that never receives historicalDataEnd.
+            with self.assertRaises(broker.HistoryError) as err:
+                await asyncio.to_thread(gateway.history,'GE',duration='4 D',timeout=.03,end='20261224-05:00:00')
+            self.assertTrue(err.exception.timed_out)
+            cancel.assert_called_once_with(send.call_args.args[0])
 
     async def test_watchdog_late_start_disconnect_and_reconnect(self):
         with patch.dict('os.environ',{'TRADER_IB_ENABLED':'0'}):
@@ -466,7 +490,7 @@ class ApiTests(unittest.TestCase):
                     with lock: self.active-=1
         history=History()
         with s.db() as c: s.put_broker_history(c,'AAA',dict(bars=bars[:-1],source='IBKR daily history'))
-        with patch.multiple(scanning,REQUESTS_PER_SECOND=1000,NEXT_REQUEST=0):
+        with patch.multiple(scanning,REQUESTS_PER_SECOND=1000,HISTORY_START_RATE=1000):
             first=self.run_direct_scan('speed',history,['AAA','BBB','CCC'])['report']
             self.assertEqual(first['fetched'],3)
             self.assertEqual(first['incremental'],1)
@@ -486,7 +510,7 @@ class ApiTests(unittest.TestCase):
                 if key=='SLOW': time.sleep(.6)
                 return bars
         start=time.monotonic()
-        with patch.multiple(scanning,REQUESTS_PER_SECOND=1000,NEXT_REQUEST=0):
+        with patch.multiple(scanning,REQUESTS_PER_SECOND=1000,HISTORY_START_RATE=1000):
             report=self.run_direct_scan('deadline',SlowHistory(),['FAST','SLOW'],budget=.25)['report']
         self.assertGreaterEqual(time.monotonic()-start,.6)
         self.assertTrue(report['target_exceeded'])
@@ -495,6 +519,83 @@ class ApiTests(unittest.TestCase):
         with s.db() as c:
             self.assertIsNotNone(s.cached_broker_history(c,'FAST'))
             self.assertIsNotNone(s.get(c,'deadline','scan_runs',report['id']))
+
+    def test_slow_history_drains_instead_of_cancelling_and_keeps_every_symbol(self):
+        bars=session_bars()
+        first_wave=threading.Event(); release=threading.Event(); lock=threading.Lock()
+        class Feed:
+            connected=True
+            calls=[]
+            active=peak=0
+            def history(self,key,*,duration,end,timeout):
+                with lock:
+                    self.calls.append((key,timeout)); self.active+=1; self.peak=max(self.active,self.peak)
+                    if len(self.calls)==4: first_wave.set()
+                try:
+                    if not release.wait(3): raise AssertionError('test did not release broker')
+                    return bars
+                finally:
+                    with lock: self.active-=1
+        feed=Feed(); updates={}; drained=threading.Event()
+        def update(**kwargs):
+            updates.update(kwargs)
+            if 'letting open requests finish' in kwargs.get('message',''): drained.set()
+        with patch.multiple(scanning,HISTORY_START=4,HISTORY_START_RATE=1000,REQUESTS_PER_SECOND=1000,HISTORY_SLOW_SECONDS=.08):
+            pool=scanning.ThreadPoolExecutor(max_workers=1)
+            try:
+                task=pool.submit(scanning.run,'slowwave',dict(universe='custom',strategy='fs',symbols=['SLOW'+str(i) for i in range(12)],fetch=True,date='2026-03-31'),
+                                 'slowwave-run',update,feed,app.candles,app.make_signal,time.monotonic()+.06)
+                self.assertTrue(first_wave.wait(1))
+                self.assertTrue(drained.wait(1))
+                self.assertEqual(len(feed.calls),4)
+                self.assertEqual(scanning.history_dispatch(feed).snapshot()['limit'],2)
+                release.set(); task.result(timeout=3)
+            finally:
+                release.set(); pool.shutdown()
+        report=updates['report']
+        self.assertEqual((report['checked'],report['history_requests'],report['history_timeouts'],report['history_retries']),(12,12,0,0))
+        self.assertTrue(report['target_exceeded'])
+        self.assertEqual({timeout for _,timeout in feed.calls},{scanning.HISTORY_REPLY_TIMEOUT})
+
+    def test_history_dispatch_shares_active_reads_and_backs_off_on_pacing(self):
+        gate=threading.Event()
+        class Feed:
+            connected=True
+            def history(self,key,**kwargs):
+                gate.wait(2)
+                if key=='THROTTLED': raise broker.history_error(162,'historical data pacing violation')
+                return [key]
+        feed=Feed(); controller=scanning.history_dispatch(feed)
+        with patch.multiple(scanning,HISTORY_START_RATE=1000,REQUESTS_PER_SECOND=1000):
+            pending=controller.submit(feed,'THROTTLED','4 D','end')
+            self.assertIs(controller.submit(feed,'THROTTLED','4 D','end'),pending)
+            self.assertIsNone(controller.submit(feed,'THROTTLED','2 D','end'))
+            gate.set()
+            with self.assertRaises(broker.HistoryError): pending.result(timeout=1)
+            for _ in range(100):
+                if controller.snapshot()['backoff_seconds']: break
+                time.sleep(.002)
+            self.assertGreater(controller.snapshot()['backoff_seconds'],0)
+            self.assertIsNone(controller.submit(feed,'NEXT','4 D','end'))
+
+    def test_separate_gaps_do_not_redownload_the_complete_middle(self):
+        bars=session_bars(n=60)
+        gap_indices=[12,59]
+        gaps={bars[i]['date']:bars[i] for i in gap_indices}
+        class Feed:
+            connected=True
+            calls=[]
+            def history(self,key,*,duration,end,timeout):
+                self.calls.append((duration,end))
+                day=sorted(gaps)[-len(self.calls)]
+                return [gaps[day]]
+        feed=Feed()
+        with s.db() as db:
+            s.put_broker_history(db,'GAPPAIR',dict(bars=[b for b in bars if b['date'] not in gaps],source='IBKR daily history'))
+        with patch.multiple(scanning,REQUESTS_PER_SECOND=1000,HISTORY_START_RATE=1000):
+            report=self.run_direct_scan('gappair',feed,['GAPPAIR'])['report']
+        self.assertEqual(report['history_requests'],2)
+        self.assertEqual(feed.calls,[scanning.history_request((d,),scanning.exchange_now().date().isoformat()) for d in reversed(sorted(gaps))])
 
     def test_cold_fetch_overlaps_cached_evaluation_and_is_shared(self):
         bars=session_bars()
@@ -513,7 +614,7 @@ class ApiTests(unittest.TestCase):
             evaluated.set()
             return original(data,*args)
         market=Market()
-        with patch.object(r,'grade_matches',side_effect=measure), patch.multiple(scanning,NEXT_REQUEST=0):
+        with patch.object(r,'grade_matches',side_effect=measure), patch.object(scanning,'HISTORY_START_RATE',1000):
             first=self.run_direct_scan('pipeline',market,['COLD','WARM'])['report']
             self.assertEqual((first['cached'],first['fetched']), (1,1))
         with s.db() as db:
@@ -522,7 +623,7 @@ class ApiTests(unittest.TestCase):
             priv=[{**bars[-1],'close':102}]
             s.put(db,'another','history',dict(bars=priv,source='Imported CSV'),'COLD')
             self.assertEqual(s.market_history(db,'another','COLD')['bars'],priv)
-        with patch.multiple(scanning,NEXT_REQUEST=0):
+        with patch.object(scanning,'HISTORY_START_RATE',1000):
             second=self.run_direct_scan('third',market,['COLD'])['report']
         self.assertEqual((market.calls,second['broker_cache_reused']),(['COLD'],1))
 
@@ -545,7 +646,7 @@ class ApiTests(unittest.TestCase):
         feed=Feed()
         with s.db() as db:
             s.put_broker_history(db,'GAP',dict(bars=bars[:55]+bars[56:],source='IBKR daily history',scan_attempts={'2026-03-31':500}))
-        with patch.multiple(scanning,REQUESTS_PER_SECOND=1000,NEXT_REQUEST=0,RETRY_DELAY=.01):
+        with patch.multiple(scanning,REQUESTS_PER_SECOND=1000,HISTORY_START_RATE=1000,RETRY_DELAY=.01,HISTORY_IDENTICAL_DELAY=.03):
             first=self.run_direct_scan('gap',feed,['GAP'])['report']
             second=self.run_direct_scan('gap2',feed,['GAP'])['report']
         _,end=scanning.history_request((missing['date'],),'2026-03-31')
@@ -561,7 +662,7 @@ class ApiTests(unittest.TestCase):
                 self.calls.append((duration,end))
                 return bars[-20:] if len(self.calls)==1 else bars[-50:-20]
         feed=Feed()
-        with patch.multiple(scanning,REQUESTS_PER_SECOND=1000,NEXT_REQUEST=0):
+        with patch.multiple(scanning,REQUESTS_PER_SECOND=1000,HISTORY_START_RATE=1000):
             result=self.run_direct_scan('truncate',feed,['TRUNC'])['report']
         self.assertEqual(result['history_requests'],2)
         self.assertEqual(feed.calls[1],scanning.history_request(tuple(b['date'] for b in bars[-50:-20]),'2026-03-31'))
@@ -577,6 +678,7 @@ class ApiTests(unittest.TestCase):
                 broker.check_daily_duration(duration)
                 return bars
         feed=Feed()
+        with s.db() as db: db.execute("DELETE FROM broker_history WHERE symbol='SPY'")
         with patch.object(scanning,'exchange_now',return_value=datetime(2026,12,24,15,tzinfo=timezone.utc)), patch.object(app,'BROKER',feed), patch.object(universes,'members') as members:
             self.call(c,'scan',dict(strategy='cap',symbols='SPY',universe='sp500',date=day,fetch=True),400)
             first=self.wait_job(c,self.call(c,'scan',dict(strategy='cap',symbols='SPY',date=day,grade=3,fetch=True)))
@@ -605,7 +707,7 @@ class ApiTests(unittest.TestCase):
         feed=Feed()
         with s.db() as db:
             for key in symbols[1:]: s.put_broker_history(db,key,dict(bars=bars[:-1],source='IBKR daily history'))
-        with patch.object(scanning,'exchange_now',return_value=datetime(2026,12,24,15,tzinfo=timezone.utc)), patch.object(universes,'members',return_value=(symbols,'S&P 500',False)), patch.object(app,'BROKER',feed), patch.multiple(scanning,REQUESTS_PER_SECOND=10000,NEXT_REQUEST=0):
+        with patch.object(scanning,'exchange_now',return_value=datetime(2026,12,24,15,tzinfo=timezone.utc)), patch.object(universes,'members',return_value=(symbols,'S&P 500',False)), patch.object(app,'BROKER',feed), patch.multiple(scanning,REQUESTS_PER_SECOND=10000,HISTORY_START_RATE=10000):
             args=dict(strategy='cap',universe='sp500',date=day,fetch=True)
             report=self.wait_scan(c,self.call(c,'scan',args))
             self.assertEqual((report['checked'],report['history_requests'],report['incremental']),(503,503,502))
@@ -624,7 +726,7 @@ class ApiTests(unittest.TestCase):
                 self.calls.append((key,duration))
                 raise broker.history_error(321,'Historical data request for durations longer than 12 months must be made in years.')
         feed=Feed()
-        with patch.object(universes,'members',return_value=(symbols,'S&P 500',False)), patch.object(app,'BROKER',feed), patch.object(s,'cached_broker_history',return_value=None), patch.multiple(scanning,REQUESTS_PER_SECOND=10000,NEXT_REQUEST=0):
+        with patch.object(universes,'members',return_value=(symbols,'S&P 500',False)), patch.object(app,'BROKER',feed), patch.object(s,'cached_broker_history',return_value=None), patch.multiple(scanning,REQUESTS_PER_SECOND=10000,HISTORY_START_RATE=10000):
             j=self.wait_job(c,self.call(c,'scan',dict(strategy='cap',universe='sp500',date='2026-03-31',fetch=True,history_source='ibkr')))
         self.assertEqual((j['state'],j['checked'],j['total']),('error',0,503))
         self.assertEqual(len(j['blockers']),503)
@@ -660,7 +762,7 @@ class ApiTests(unittest.TestCase):
                 if len(self.calls)==1: return bars[:index]+[dict(bars[index],volume=-1)]+bars[index+1:]
                 return [bars[index]]
         feed=Feed()
-        with patch.multiple(scanning,REQUESTS_PER_SECOND=1000,NEXT_REQUEST=0):
+        with patch.multiple(scanning,REQUESTS_PER_SECOND=1000,HISTORY_START_RATE=1000):
             result=self.run_direct_scan('invalidbar',feed,['INVALID'])['report']
         self.assertEqual((result['checked'],result['invalid_ibkr_bars'],result['history_requests']),(1,1,2))
         self.assertEqual(feed.calls[1],scanning.history_request((bars[index]['date'],),'2026-12-24'))
@@ -677,7 +779,7 @@ class ApiTests(unittest.TestCase):
                 if key=='DENIED': raise broker.history_error(162,'No market data permissions')
                 return bars if key=='PASS' else bars[-30:-1]
         feed=Feed()
-        with patch.object(app,'BROKER',feed), patch.multiple(scanning,REQUESTS_PER_SECOND=1000,NEXT_REQUEST=0,RETRY_DELAY=.01):
+        with patch.object(app,'BROKER',feed), patch.multiple(scanning,REQUESTS_PER_SECOND=1000,HISTORY_START_RATE=1000,RETRY_DELAY=.01,HISTORY_IDENTICAL_DELAY=.03):
             for output in ('entries','matched'):
                 j=self.wait_job(c,self.call(c,'scan',dict(strategy='cap',symbols='PASS DENIED SHORTFALL',date=bars[-1]['date'],fetch=True,output=output)))
                 self.assertEqual((j['state'],j['code'],j['checked'],j['total']),('error','coverage_incomplete',1,3))
@@ -685,7 +787,8 @@ class ApiTests(unittest.TestCase):
                 self.assertNotIn('report',j)
                 self.assertEqual(j['candidates'],[])
         self.assertEqual(feed.calls.count('DENIED'),2)
-        self.assertEqual(feed.calls.count('SHORTFALL'),2*len(scanning.RETRIES))
+        # The first run made progress once; only consecutive no-progress attempts are capped.
+        self.assertEqual(feed.calls.count('SHORTFALL'),1+2*scanning.MAX_STALLED_ATTEMPTS)
         for route in ('scan_runs','signals','scan_watchlists'): self.assertEqual(self.call(c,route),[])
         with s.db() as db:
             self.assertEqual(s.cached_broker_history(db,'SHORTFALL')['bars'],bars[-30:-1])
