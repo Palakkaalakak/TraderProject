@@ -61,6 +61,33 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls,[('SPY',dict(endDateTime='20261224-05:00:00',durationStr='2 Y',barSizeSetting='1 day',
                                            whatToShow='TRADES',useRTH=True,formatDate=1,keepUpToDate=False,timeout=broker.HISTORY_REPLY_TIMEOUT))])
 
+    async def test_history_resolves_only_rejected_descriptors_and_never_guesses(self):
+        from ib_async import RequestError, Stock
+        with patch.dict('os.environ', {'TRADER_IB_ENABLED':'0'}):
+            gateway=broker.MarketGateway()
+        class Feed:
+            requests=[]
+            lookups=[]
+            def isConnected(self): return True
+            async def reqHistoricalDataAsync(self, stock, **kwargs):
+                self.requests.append((stock.symbol,stock.conId))
+                if not stock.conId and stock.symbol!='NORMAL':
+                    raise RequestError(1,200,'No security definition has been found')
+                return [SimpleNamespace(date='20261224',open=100,high=105,low=95,close=101,volume=250000)]
+            async def qualifyContractsAsync(self, stock):
+                self.lookups.append(stock.symbol)
+                if stock.symbol=='AMBIG': return [None]
+                return [Stock(stock.symbol,'SMART','USD',conId=1234,primaryExchange='NASDAQ')]
+        gateway.port=4002; gateway.loop=asyncio.get_running_loop(); gateway.contracts={}; gateway.ib=Feed()
+        for symbol in ('NORMAL','RESOLVE','RESOLVE'):
+            bars=await asyncio.to_thread(gateway.history,symbol,duration='2 D')
+            self.assertEqual(bars[0]['date'],'2026-12-24')
+        with self.assertRaisesRegex(broker.HistoryError,'could not resolve'):
+            await asyncio.to_thread(gateway.history,'AMBIG',duration='2 D')
+        self.assertEqual(gateway.ib.lookups,['RESOLVE','AMBIG'])
+        self.assertEqual(gateway.ib.requests,[('NORMAL',0),('RESOLVE',0),('RESOLVE',1234),('RESOLVE',1234),('AMBIG',0)])
+        self.assertNotIn('AMBIG',gateway.contracts)
+
     async def test_ib_async_waits_for_historical_end_and_owns_wire_cancellation(self):
         from ib_async import BarData, IB
         with patch.dict('os.environ',{'TRADER_IB_ENABLED':'0'}):
@@ -786,6 +813,11 @@ class ApiTests(unittest.TestCase):
                 self.assertEqual({b['symbol'] for b in j['blockers']},{'SHORTFALL','DENIED'})
                 self.assertNotIn('report',j)
                 self.assertEqual(j['candidates'],[])
+                self.assertEqual(j['match_count'],1)
+                self.assertEqual([x['symbol'] for x in j['verified_matches']['cap']],['PASS'])
+                self.assertEqual(j['strategy_checks']['cap'],dict(requested=3,checked=1,eligible=1,matches=1,unresolved=2))
+                diagnostic=self.call(c,'scanner_workspace')['diagnostic']
+                self.assertEqual((diagnostic['job_id'],diagnostic['verified_matches']),(j['id'],j['verified_matches']))
         self.assertEqual(feed.calls.count('DENIED'),2)
         # The first run made progress once; only consecutive no-progress attempts are capped.
         self.assertEqual(feed.calls.count('SHORTFALL'),1+2*scanning.MAX_STALLED_ATTEMPTS)
@@ -795,6 +827,49 @@ class ApiTests(unittest.TestCase):
             s.put(db,'coverage','scan_runs',dict(eligible={},missing=['DENIED']),'legacy')
         self.assertIsNone(self.call(c,'scanner_workspace')['latest'])
         self.call(c,'scan_watchlists',dict(scan_id='legacy',name='Do not save',source='matched'),400)
+        other=self.client(); self.call(other,'signup',{'name':'diagother','password':'coverage-test-password'})
+        self.assertIsNone(self.call(other,'scanner_workspace')['diagnostic'])
+        with s.db() as db:
+            self.assertNotIn('scan_diagnostics',{row['kind'] for row in gh.snapshot(db)['records']})
+        self.wait_scan(c,self.call(c,'scan',dict(strategy='cap',symbols='PASS',date=bars[-1]['date'])))
+        self.assertIsNone(self.call(c,'scanner_workspace')['diagnostic'])
+        self.assertEqual([x['symbol'] for x in self.call(c,'signals')],['PASS'])
+
+    def test_no_data_and_stale_latest_session_retry_current_endpoint_not_another_date(self):
+        target='2026-12-24'; bars=session_bars(target)
+        class Feed:
+            connected=True
+            requests=[]
+            def history(self,key,*,duration,end,timeout):
+                self.requests.append((key,duration,end))
+                if end is not None:
+                    if key=='EMPTY': raise broker.history_error(162,'HMDS query returned no data')
+                    return bars[-2:-1]
+                return [bars[-1],dict(bars[-1],date='2026-12-28')]
+        feed=Feed()
+        with s.db() as db:
+            for symbol in ('EMPTY','STALE'):
+                s.put_broker_history(db,symbol,dict(source='IBKR daily history',bars=bars[:-1]))
+        now=datetime(2026,12,24,21,tzinfo=timezone.utc)
+        with patch.object(scanning,'exchange_now',return_value=now), patch.multiple(scanning,HISTORY_START_RATE=1000,REQUESTS_PER_SECOND=1000,RETRY_DELAY=.01):
+            report=self.run_direct_scan('latestrepair',feed,['EMPTY','STALE'],strategy='smr',date=target)['report']
+        self.assertEqual((report['session'],report['checked'],report['history_requests']),(target,2,4))
+        self.assertEqual(set(feed.requests),{('EMPTY','2 D','20261224-18:15:00'),('EMPTY','2 D',None),
+                                             ('STALE','2 D','20261224-18:15:00'),('STALE','4 D',None)})
+        with s.db() as db: self.assertEqual(s.cached_broker_history(db,'EMPTY')['bars'],bars)
+
+    def test_complete_strategy_can_match_even_when_another_needs_older_bars(self):
+        bars,_=cap_fixture()
+        class Offline: connected=False
+        with s.db() as db:
+            s.put_broker_history(db,'ONLYCAP',dict(source='IBKR daily history',bars=bars))
+        job=self.run_direct_scan('separate',Offline(),['ONLYCAP'],strategy='',fetch=False)
+        self.assertEqual((job['checked'],job['total'],job['state']),(0,1,'error'))
+        self.assertEqual(job['strategy_checks']['base']['unresolved'],1)
+        self.assertEqual(job['strategy_checks']['cap'],dict(requested=1,checked=1,eligible=1,matches=1,unresolved=0))
+        self.assertEqual(job['verified_matches']['cap'][0]['symbol'],'ONLYCAP')
+        self.assertNotIn('report',job)
+        with s.db() as db: self.assertEqual(s.records(db,'separate','signals'),[])
 
     def test_private_gap_and_missing_benchmark_are_not_non_matches(self):
         bars,benchmark=cap_fixture()

@@ -293,7 +293,8 @@ class Web(BaseHTTPRequestHandler):
             if route in ('trades','experiments','option'): return s.ledger(c,owner,route,portfolio)
             if route=='scanner_workspace':
                 report=c.execute("SELECT body FROM records WHERE owner=? AND kind='scan_runs' AND json_extract(body,'$.coverage')='complete' ORDER BY rowid DESC LIMIT 1",(owner,)).fetchone()
-                return {'signals':s.records(c,owner,'signals'),'latest':json.loads(report[0]) if report else None,'lists':s.records(c,owner,'scan_watchlists')}
+                return {'signals':s.records(c,owner,'signals'),'latest':json.loads(report[0]) if report else None,'lists':s.records(c,owner,'scan_watchlists'),
+                        'diagnostic':s.get(c,owner,'scan_diagnostics','latest')}
             if route=='scan_job': return scanning.status(owner,text(d.get('id'),64))
             if route=='strategy_guide':
                 key=text(d.get('key'),50)

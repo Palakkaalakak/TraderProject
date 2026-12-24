@@ -46,10 +46,10 @@ def daily_history_duration(days):
 
 
 class HistoryError(ValueError):
-    def __init__(self, message, *, retryable=False, pacing=False, timed_out=False, code=None, detail=None):
+    def __init__(self, message, *, retryable=False, pacing=False, timed_out=False, no_data=False, code=None, detail=None):
         super().__init__(message)
         self.retryable, self.pacing, self.timed_out = retryable, pacing, timed_out
-        self.code, self.detail = code, detail
+        self.code, self.detail, self.no_data = code, detail, no_data
 
 
 def check_daily_duration(duration):
@@ -74,8 +74,10 @@ def history_error(code, message):
         return result('IBKR could not resolve the stock contract')
     if code == 366 or 'query cancelled' in details or 'query canceled' in details:
         return result('IBKR historical request was cancelled; retrying may recover it', retryable=True)
-    if code in (165, 166) or 'no data' in details:
-        return result('IBKR has no bars for the requested interval')
+    if code == 166:
+        return result('IBKR does not have history for this expired contract')
+    if code == 165 or 'no data' in details:
+        return result('IBKR has no bars for the requested interval', no_data=True)
     if code in (321, 336, 337, 343, 10314) or 'must be made in years' in details:
         return result(f'IBKR rejected the historical request (code {code})')
     return result(f'IBKR history request failed (code {code})', retryable=True)
@@ -174,7 +176,8 @@ class MarketGateway:
         from ib_async import Stock
         if symbol not in self.contracts:
             result=await self.ib.qualifyContractsAsync(Stock(symbol.replace('.',' '),'SMART','USD'))
-            if not result: raise ValueError('No qualifying IBKR stock contract')
+            if not result or result[0] is None or result[0].conId <= 0:
+                raise ValueError('No unique qualifying IBKR stock contract')
             self.contracts[symbol]=result[0]
         return self.contracts[symbol]
 
@@ -215,12 +218,28 @@ class MarketGateway:
         async def run():
             from ib_async import RequestError, Stock
             stock=self.contracts.get(symbol) or Stock(symbol.replace('.',' '),'SMART','USD')
+            async def request(contract):
+                return await self.ib.reqHistoricalDataAsync(contract,endDateTime=end or '',durationStr=duration,
+                    barSizeSetting='1 day',whatToShow='TRADES',useRTH=True,formatDate=1,keepUpToDate=False,timeout=timeout)
             started = self.loop.time()
             try:
-                bars=await self.ib.reqHistoricalDataAsync(stock,endDateTime=end or '',durationStr=duration,
-                    barSizeSetting='1 day',whatToShow='TRADES',useRTH=True,formatDate=1,keepUpToDate=False,timeout=timeout)
+                bars = await request(stock)
             except RequestError as error:
-                raise history_error(error.code,error.message) from error
+                if error.code != 200 or stock.conId:
+                    raise history_error(error.code,error.message) from error
+                # Don't qualify every ticker. Only resolve a rejected descriptor,
+                # and never select an ambiguous contract.
+                try:
+                    stock = await asyncio.wait_for(self._stock(symbol),10)
+                except TimeoutError as exc:
+                    raise HistoryError('IBKR contract lookup timed out',retryable=True) from exc
+                except (RequestError, ValueError) as exc:
+                    raise history_error(error.code,error.message) from exc
+                started = self.loop.time()
+                try:
+                    bars = await request(stock)
+                except RequestError as exc:
+                    raise history_error(exc.code,exc.message) from exc
             # ib_async clears and cancels timed-out reads; an immediate empty reply is different.
             if not bars and self.loop.time()-started >= timeout:
                 raise HistoryError(f'IBKR did not complete the historical request within {timeout:g}s',

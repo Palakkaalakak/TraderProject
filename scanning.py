@@ -286,6 +286,7 @@ class Work:
     last_sent: float = 0
     padding: int = 2
     recovered: set = field(default_factory=set)
+    retry_latest: bool = False
 
 
 def run(owner, request, id, update, broker, validate, signal, deadline):
@@ -293,6 +294,7 @@ def run(owner, request, id, update, broker, validate, signal, deadline):
     now = exchange_now()
     kind, strat, asof = (request[k] for k in ('universe', 'strategy', 'date'))
     today, target = now.date().isoformat(), last_session(asof, now).isoformat()
+    is_latest = target == last_session(today, now).isoformat()
     profiles = [strat] if strat else list(r.MIN_BARS)
     grade, output = request.get('grade', 1), request.get('output', 'entries')
     variant, quality = request.get('cap_variant', 'tos'), request.get('quality', False)
@@ -348,6 +350,10 @@ def run(owner, request, id, update, broker, validate, signal, deadline):
     context_request = context_provider_error = None
     matched, eligible = defaultdict(list), defaultdict(list)
     stats, sources = Counter(), Counter()
+    checks = {k: dict(requested=len(membership[modes[k]]), checked=0, eligible=0, matches=0) for k in profiles}
+
+    def strategy_checks():
+        return {k: {**counts, 'unresolved': counts['requested']-counts['checked']} for k, counts in checks.items()}
     entries, blockers, deferred = [], [], []
     ready, delayed, pending, staged = deque(), [], {}, {}
     controller = history_dispatch(broker)
@@ -387,34 +393,47 @@ def run(owner, request, id, update, broker, validate, signal, deadline):
         return rows, metrics, sides, needs, tuple(d for d in required if d not in rows), rejected, required
 
     def evaluate(work, check):
-        rows, metrics, sides, _, _, rejected, _ = check
-        if rejected:
-            stats['quality_rejected'] += 1
-        else:
-            hits = []
-            for k, directions in sides.items():
-                if not directions or eligible_only: continue
+        rows, metrics, sides, needs, missing, rejected, _ = check
+        resolved = 0
+        for k in work.profiles:
+            # A missing old bar for a long-lookback rule must not hide a short
+            # rule's match. It still blocks publishing the full scan.
+            if missing and missing[-1] >= sessions[-needs[k]]:
+                continue
+            directions = sides.get(k, set())
+            hits, context_missing = [], False
+            if directions and not eligible_only:
                 bars = [rows[d] for d in sessions[-planned[k]:]]
                 for _, direction, rule, evidence in r.grade_matches(bars, [k], grades[k], benchmark, variant):
                     if direction not in directions or any(e['passed'] is False for e in evidence): continue
                     if any(e['passed'] is None for e in evidence):
-                        blockers.append(dict(symbol=work.symbol, strategies=[k], missing_sessions=0, first_session=target,
-                                             last_session=target, reason=context_issue, source=work.source,
-                                             request=context_request, provider_error=context_provider_error))
-                        return
+                        context_missing = True
+                        continue
                     scan = dict(grade=grades[k], evidence=evidence, ruleset=r.RULESET, history_source=work.source,
                                 variant=variant if k == 'cap' else 'daily', quality=metrics)
-                    hits.append((k, direction, rule, scan))
-            for k, directions in sides.items():
-                if directions: eligible[k].append(dict(symbol=work.symbol, sides=sorted(directions)))
-            for k, direction, rule, scan in hits:
+                    hits.append((direction, rule, scan))
+            if context_missing:
+                blockers.append(dict(symbol=work.symbol, strategies=[k], missing_sessions=0, first_session=target,
+                                     last_session=target, reason=context_issue, source=work.source,
+                                     request=context_request, provider_error=context_provider_error))
+            else:
+                resolved += 1
+                checks[k]['checked'] += 1
+            if directions:
+                eligible[k].append(dict(symbol=work.symbol, sides=sorted(directions)))
+                checks[k]['eligible'] += 1
+            for direction, rule, scan in hits:
                 matched[k].append(dict(symbol=work.symbol, side=direction, date=target, rule=rule, scan=scan))
+                checks[k]['matches'] += 1
                 stats['matches'] += 1
                 preview.appendleft(dict(symbol=work.symbol, strategy=k, side=direction, date=target))
                 if output == 'entries':
                     entries.append((work.symbol, k, direction, target, rows[target]['close'], rule, work.source, regime, scan))
-        stats['checked'] += 1
-        sources[work.source] += 1
+        if rejected:
+            stats['quality_rejected'] += 1
+        if resolved == len(work.profiles):
+            stats['checked'] += 1
+            sources[work.source] += 1
 
     def finish(work, check, problem='', provider_error=None):
         nonlocal benchmark, benchmark_symbol, context_pending, context_issue, context_request, context_provider_error
@@ -438,8 +457,7 @@ def run(owner, request, id, update, broker, validate, signal, deadline):
             blockers.append(dict(symbol=work.symbol, strategies=affected, missing_sessions=len(missing),
                                  first_session=missing[0], last_session=missing[-1], sample_sessions=list(missing[-8:]),
                                  reason=problem, source=work.source, request=work.request, provider_error=provider_error))
-            return
-        if work.downloaded:
+        elif work.downloaded:
             stats['fetched'] += 1
             stats['incremental'] += work.incremental
         else:
@@ -484,6 +502,8 @@ def run(owner, request, id, update, broker, validate, signal, deadline):
             if not broker.connected: break
             work, check = ready[0]
             duration, end = history_request(check[-3], today, padding=work.padding)
+            if work.retry_latest and check[-3][-1] == target:
+                end = None  # IBKR's documented 'up to now' form; coverage still pins target.
             params = dict(duration=duration, end_utc=end)
             if (error := rejected_parameters.get((duration, end))) is not None:
                 ready.popleft()
@@ -508,12 +528,15 @@ def run(owner, request, id, update, broker, validate, signal, deadline):
     def collect(future, work, check):
         previous = check[-3]
         retry, issue, provider_error = True, 'IBKR returned no bars for the requested sessions', None
+        try_latest = is_latest and previous[-1] == target and not work.retry_latest
         try:
             raw = future.result() or []
         except HistoryError as error:
             retry, issue = error.retryable, str(error)
             stats['history_timeouts'] += error.timed_out
             provider_error = dict(code=error.code, detail=error.detail)
+            if try_latest and error.no_data:
+                work.retry_latest, retry = True, True
             if error.detail and (error.code in (336, 337, 343) or 'must be made in years' in error.detail.lower()):
                 rejected_parameters[(work.request['duration'], work.request['end_utc'])] = error
         else:
@@ -531,6 +554,8 @@ def run(owner, request, id, update, broker, validate, signal, deadline):
                 issue = 'IBKR returned invalid daily bars and required sessions are still missing'
             if check[-3] == previous:
                 work.padding += 2  # Widen only after a no-progress reply, not on a timeout.
+                if try_latest:
+                    work.retry_latest = True
         recovered = set(previous).difference(check[-3], work.recovered)
         work.recovered.update(recovered)
         progressed = bool(recovered)
@@ -590,22 +615,29 @@ def run(owner, request, id, update, broker, validate, signal, deadline):
         affected = sorted({b['symbol'] for b in blockers})
         reasons = Counter(b['reason'] for b in blockers).most_common(1)
         common = f' Main blocker: {reasons[0][0]}.' if reasons else ''
-        update(state='error', code='coverage_incomplete', checked=stats['checked'], done=stats['done'], total=len(keys),
-               blockers=blockers, candidates=[], match_count=0, pending=0, elapsed_seconds=elapsed,
-               history_requests=stats['history_requests'], history_retries=stats['history_retries'],
-               history_timeouts=stats['history_timeouts'], invalid_ibkr_bars=stats['invalid_ibkr_bars'],
-               message=f'{stats["checked"]}/{len(keys)} tickers evaluated for {target}; {len(affected)} unresolved.{common} No results saved; valid downloads are retained.')
+        message = (f'{stats["checked"]}/{len(keys)} tickers fully evaluated for {target}; {len(affected)} unresolved. '
+                   f'{stats["matches"]} rule matches verified individually.{common} No completed scan saved; valid downloads are retained.')
+        diagnostic = dict(id=id, state='error', code='coverage_incomplete', message=message, scope=scope,
+                          as_of=asof, session=target, total=len(keys), checked=stats['checked'], done=stats['done'],
+                          blockers=blockers, candidates=[], match_count=stats['matches'], verified_matches=dict(matched),
+                          strategy_checks=strategy_checks(), output=output, quality_policy=quality, pending=0,
+                          elapsed_seconds=elapsed, history_requests=stats['history_requests'], history_retries=stats['history_retries'],
+                          history_timeouts=stats['history_timeouts'], invalid_ibkr_bars=stats['invalid_ibkr_bars'])
+        with s.db() as db:
+            s.put(db, owner, 'scan_diagnostics', {**diagnostic, 'job_id': id}, 'latest')
+        update(**diagnostic)
         return
     progress('Saving verified results…', True)
     with s.db() as db:
         db.execute('BEGIN IMMEDIATE')
+        db.execute("DELETE FROM records WHERE owner=? AND kind='scan_diagnostics'", (owner,))
         signals = [signal(db, owner, *row) for row in entries]
         report = s.put(db, owner, 'scan_runs', dict(
             coverage='complete', as_of=asof, session=target, calendar='XNYS', universe=kind, sources=labels, stale_universes=stale_universe,
             scan_symbols=scope['symbols'], history_source=history_source, invalid_ibkr_bars=stats['invalid_ibkr_bars'],
             strategy=strat or 'all', requested=len(keys), checked=stats['checked'], matches=stats['matches'], matched=dict(matched),
             grade=grade, grades=grades, output=output, cap_variant=variant, ruleset=r.RULESET, history_bars=planned, quality_policy=quality,
-            quality_rejected=stats['quality_rejected'], data_sources=dict(sources), benchmark=benchmark_symbol, broker_failures=stats['broker_failures'],
+            quality_rejected=stats['quality_rejected'], strategy_checks=strategy_checks(), data_sources=dict(sources), benchmark=benchmark_symbol, broker_failures=stats['broker_failures'],
             eligible={k: sorted(eligible[k], key=lambda x: x['symbol']) for k in profiles}, signal_ids=[t['id'] for t in signals],
             created=s.now(), target_exceeded=time.monotonic()>=deadline, fetched=stats['fetched'], cached=stats['cached'],
             broker_cache_reused=stats['broker_cache_reused'], incremental=stats['incremental'], history_requests=stats['history_requests'],
