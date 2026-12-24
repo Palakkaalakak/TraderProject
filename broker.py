@@ -4,6 +4,7 @@ from collections import OrderedDict
 from datetime import datetime, timezone
 import math
 import os
+import re
 import threading
 import time
 
@@ -32,23 +33,55 @@ def connection_problem(error):
     return f'API connection failed ({type(error).__name__})'
 
 
+# IBKR Historical Bars → Max Duration Per Bar Size (1 day).
+DAILY_DURATION_LIMITS = {'D': 365, 'W': 52, 'M': 12, 'Y': 68}
+
+
+def daily_history_duration(days):
+    if days <= 0:
+        raise ValueError('History duration must be positive')
+    # Express windows beyond one year in whole years, never as 13+ months.
+    return f'{days} D' if days <= DAILY_DURATION_LIMITS['D'] else f'{(days+364)//365} Y'
+
+
 class HistoryError(ValueError):
-    def __init__(self, message, *, retryable=False, pacing=False):
+    def __init__(self, message, *, retryable=False, pacing=False, code=None, detail=None):
         super().__init__(message)
         self.retryable, self.pacing = retryable, pacing
+        self.code, self.detail = code, detail
+
+
+def check_daily_duration(duration):
+    match = re.fullmatch(r'([1-9][0-9]{0,2}) ([DWMY])', duration)
+    if match and int(match[1]) <= DAILY_DURATION_LIMITS[match[2]]:
+        return
+    raise HistoryError(f'Invalid IBKR daily duration: {duration!r}. Use at most 365 D, 52 W, 12 M or 68 Y.')
 
 
 def history_error(code, message):
-    details = message.lower()  # Code 162 serves several unrelated error types.
-    if 'pacing' in details or code == 420:
-        return HistoryError('IBKR throttled the historical request', retryable=True, pacing=True)
+    detail = ' '.join(message.split())[:400]
+    details = detail.lower()  # Code 162 serves several unrelated error types.
+    def result(reason, **kwargs):
+        return HistoryError(reason, code=code, detail=detail, **kwargs)
+    if 'pacing' in details or code in (100, 420):
+        return result('IBKR throttled the historical request', retryable=True, pacing=True)
+    if code == 10197 or 'competing session' in details:
+        return result('IBKR is using market data in a competing session. Check your paper and live logins.')
     if code in (354, 10089, 10167, 10186) or any(w in details for w in ('permission', 'subscription', 'not subscribed')):
-        return HistoryError('IBKR market-data permission or subscription is missing')
+        return result('IBKR market-data permission or subscription is missing')
     if code == 200:
-        return HistoryError('IBKR could not resolve the stock contract')
-    if code == 165 or 'no data' in details:
-        return HistoryError('IBKR has no bars for the requested interval')
-    return HistoryError(f'IBKR history request failed (code {code})', retryable=code not in (321, 322, 336, 337, 10314))
+        return result('IBKR could not resolve the stock contract')
+    if code in (165, 166) or 'no data' in details:
+        return result('IBKR has no bars for the requested interval')
+    if code in (321, 336, 337, 343, 10314) or 'must be made in years' in details:
+        return result(f'IBKR rejected the historical request (code {code})')
+    return result(f'IBKR history request failed (code {code})', retryable=True)
+
+
+def daily_bar_date(value):
+    # ib_async normally returns a date object; IBKR daily wire dates are yyyyMMdd.
+    stamp = str(value)
+    return f'{stamp[:4]}-{stamp[4:6]}-{stamp[6:]}' if len(stamp)==8 and stamp.isascii() and stamp.isdigit() else stamp[:10]
 
 
 class MarketGateway:
@@ -174,17 +207,19 @@ class MarketGateway:
         return self.streams[key]
 
     def history(self,symbol,*,duration='2 Y',timeout=9,end=None):
+        check_daily_duration(duration)
         if not self.connected: raise HistoryError('IBKR disconnected during the scan', retryable=True)
         async def run():
             from ib_async import RequestError, Stock
             stock=self.contracts.get(symbol) or Stock(symbol.replace('.',' '),'SMART','USD')
             try:
-                bars=await self.ib.reqHistoricalDataAsync(stock,endDateTime=end or '',durationStr=duration,barSizeSetting='1 day',whatToShow='TRADES',useRTH=True,timeout=max(.1,timeout-.5))
+                bars=await self.ib.reqHistoricalDataAsync(stock,endDateTime=end or '',durationStr=duration,
+                    barSizeSetting='1 day',whatToShow='TRADES',useRTH=True,formatDate=1,keepUpToDate=False,timeout=max(.1,timeout-.5))
             except RequestError as error:
                 raise history_error(error.code,error.message) from error
             if not bars:  # ib_async cancels timed-out requests and returns no bars.
                 raise HistoryError('IBKR returned no bars or timed out', retryable=True)
-            return [dict(date=str(b.date)[:10],open=b.open,high=b.high,low=b.low,close=b.close,volume=float(b.volume)) for b in bars]
+            return [dict(date=daily_bar_date(b.date),open=b.open,high=b.high,low=b.low,close=b.close,volume=b.volume) for b in bars]
         future=asyncio.run_coroutine_threadsafe(run(),self.loop)
         try: return future.result(timeout)
         except (TimeoutError, OSError) as error:

@@ -303,7 +303,10 @@ class Web(BaseHTTPRequestHandler):
             if route in ('signals','watchlist','scan_runs'): return s.records(c,owner,route)
             if route=='scan_watchlists': return s.records(c,owner,'scan_watchlists')
             if route=='history':
-                sym=symbol(d.get('symbol')); bars,source=history(c,owner,sym); key=text(d.get('strategy'),50)
+                sym=symbol(d.get('symbol')); key=text(d.get('strategy'),50)
+                if d.get('history_source')=='ibkr':
+                    item=s.cached_broker_history(c,sym) or {}; bars,source=item.get('bars',[]),item.get('source','No IBKR history')
+                else: bars,source=history(c,owner,sym)
                 return dict(symbol=sym,bars=bars,source=source,indicators=r.chart_indicators(key,bars) if key in CAT else [])
             if route=='chain':
                 sym=symbol(d.get('symbol')); expiry=text(d.get('expiry'),10).replace('-','')
@@ -399,14 +402,18 @@ class Web(BaseHTTPRequestHandler):
             strategy=text(d.get('strategy'),50); today=scanning.exchange_now().date().isoformat(); asof=iso(d.get('date') or today)
             if strategy and strategy not in r.MIN_BARS: raise ValueError('Choose an automated candidate screen')
             if asof>today: raise ValueError('Scan dates cannot be in the future in New York')
-            universe=d.get('universe') or ('custom' if d.get('symbols') else 'auto')
+            raw_symbols=str(d.get('symbols') or '').strip()
+            universe=d.get('universe') or ('custom' if raw_symbols else 'auto')
             if universe not in ('auto','sp500','us','watchlist','imported','custom') and not (isinstance(universe,str) and universe.startswith('saved:') and s.get(c,owner,'scan_watchlists',universe[6:])): raise ValueError('Invalid scan universe')
-            keys=list(dict.fromkeys(symbol(x) for x in re.split(r'[\s,]+',str(d.get('symbols','')).strip()) if x)) if universe=='custom' else []
+            if raw_symbols and universe!='custom': raise ValueError('Choose Custom tickers to scan the entered symbols. No broad scan was started.')
+            keys=list(dict.fromkeys(symbol(x) for x in re.split(r'[\s,]+',raw_symbols) if x)) if universe=='custom' else []
             if universe=='custom' and not 1<=len(keys)<=100: raise ValueError('Enter 1–100 tickers for the custom universe')
             grade=integer(d.get('grade') or 1,1,4); output=d.get('output') or 'entries'; variant=d.get('cap_variant') or 'tos'
             if strategy and grade>len(r.GRADE_RULES[strategy]): raise ValueError('This strategy does not define that grade')
             if output not in ('entries','matched','eligible') or variant not in ('tos','tc2000'): raise ValueError('Invalid output or scanner variant')
-            request=dict(strategy=strategy,date=asof,universe=universe,symbols=keys,fetch=d.get('fetch') is True,grade=grade,output=output,cap_variant=variant,quality=d.get('quality') is True,watchlist_name=text(d.get('watchlist_name'),80))
+            history_source=d.get('history_source') or 'preferred'
+            if history_source not in ('preferred','ibkr'): raise ValueError('Select a valid scan history source')
+            request=dict(strategy=strategy,date=asof,universe=universe,symbols=keys,history_source=history_source,fetch=d.get('fetch') is True,grade=grade,output=output,cap_variant=variant,quality=d.get('quality') is True,watchlist_name=text(d.get('watchlist_name'),80))
             return scanning.start(owner,lambda id,progress,deadline: scanning.run(owner,request,id,progress,BROKER,candles,make_signal,deadline))
         if route=='scan_watchlists':
             if d.get('remove'):

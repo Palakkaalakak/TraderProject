@@ -15,7 +15,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 READS = {
     'session': (), 'dashboard': ('portfolio',), 'broker_status': (),
-    'strategies': (), 'strategy_guide': ('key',), 'history': ('symbol', 'strategy'),
+    'strategies': (), 'strategy_guide': ('key',), 'history': ('symbol', 'strategy', 'history_source'),
     'scanner_workspace': (), 'scan_job': ('id',), 'scan_runs': (),
     'watchlist': (), 'scan_watchlists': (), 'portfolios': (), 'portfolio': ('portfolio',),
     'trades': ('portfolio',), 'review': ('portfolio', 'follow'), 'experiments': ('portfolio',),
@@ -95,10 +95,11 @@ def main(argv=None):
     scan = commands.add_parser('scan', help='Start an explicit paper scan')
     scan.add_argument('--strategy', default='')
     scan.add_argument('--universe', default=None, help='auto, sp500, us, imported, watchlist, custom, or saved:<id>')
-    scan.add_argument('--symbols', help='Comma-separated tickers; implies custom unless overridden')
+    scan.add_argument('--symbols', help='Comma-separated tickers; requires the custom universe (default when provided)')
     scan.add_argument('--date', help='Historical as-of date (YYYY-MM-DD)')
     scan.add_argument('--grade', type=int, choices=range(1, 5), default=1)
     scan.add_argument('--output', choices=('entries', 'matched', 'eligible'), default='entries')
+    scan.add_argument('--history-source', choices=('preferred', 'ibkr'), help='Use IBKR history only, or prefer private imports')
     scan.add_argument('--fetch', action='store_true', help='Allow read-only IBKR history downloads')
     scan.add_argument('--quality', action='store_true', help='Apply the app’s execution-quality filter')
     fund = commands.add_parser('fundamentals', help='Refresh missing IBKR fundamentals in a local sign-in browser')
@@ -126,7 +127,7 @@ def main(argv=None):
         elif args.command == 'fundamentals':
             result, _ = client.request('fundamentals',data={'symbol':args.symbol,'force':args.force})
         elif args.command == 'scan':
-            data = {key: getattr(args, key) for key in ('strategy', 'universe', 'symbols', 'date', 'grade', 'output', 'fetch', 'quality') if getattr(args, key) is not None}
+            data = {key: getattr(args, key) for key in ('strategy', 'universe', 'symbols', 'date', 'grade', 'output', 'history_source', 'fetch', 'quality') if getattr(args, key) is not None}
             result, _ = client.request('scan', data=data)
         else:
             if args.seconds < 0: parser.error('wait seconds must not be negative')

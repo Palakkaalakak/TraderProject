@@ -4,6 +4,7 @@ from datetime import date, datetime, timedelta, timezone
 import random
 from http.cookiejar import CookieJar
 from pathlib import Path
+from types import SimpleNamespace
 import tempfile
 import threading
 import time
@@ -29,6 +30,36 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(broker.configured_ports('auto'),broker.DEFAULT_PORTS)
         self.assertEqual(broker.configured_ports('4050'),(4050,))
         with self.assertRaises(ValueError): broker.configured_ports('65536')
+
+    def test_daily_duration_and_gateway_rejection(self):
+        for days, duration in ((2,'2 D'),(365,'365 D'),(366,'2 Y'),(730,'2 Y'),(731,'3 Y')):
+            self.assertEqual(broker.daily_history_duration(days),duration)
+            broker.check_daily_duration(duration)
+        for duration in ('366 D','53 W','13 M','19 M','0 Y','69 Y'):
+            with self.assertRaises(broker.HistoryError): broker.check_daily_duration(duration)
+        message="Error validating request.-'ReqHistoricalData(20)' : cause - Historical data request for durations longer than 12 months must be made in years.;]"
+        error=broker.history_error(321,message)
+        self.assertEqual((error.code,error.detail,error.retryable),(321,message,False))
+        self.assertFalse(broker.history_error(10197,'No market data during competing session').retryable)
+        self.assertTrue(broker.history_error(162,'Historical data request pacing violation').pacing)
+
+    async def test_history_client_arguments_and_daily_wire_date(self):
+        with patch.dict('os.environ',{'TRADER_IB_ENABLED':'0'}):
+            gateway=broker.MarketGateway()
+        calls=[]
+        class Feed:
+            def isConnected(self): return True
+            async def reqHistoricalDataAsync(self,stock,**kwargs):
+                calls.append((stock.symbol,kwargs))
+                return [SimpleNamespace(date='20261223',open=100,high=105,low=95,close=101,volume=250000)]
+        gateway.port=4002; gateway.loop=asyncio.get_running_loop(); gateway.contracts={}; gateway.ib=Feed()
+        with self.assertRaisesRegex(broker.HistoryError,'Invalid IBKR daily duration'):
+            await asyncio.to_thread(gateway.history,'SPY',duration='14 M')
+        self.assertEqual(calls,[])
+        rows=await asyncio.to_thread(gateway.history,'SPY',duration='2 Y',end='20261224-05:00:00')
+        self.assertEqual(rows[0]['date'],'2026-12-23')
+        self.assertEqual(calls,[('SPY',dict(endDateTime='20261224-05:00:00',durationStr='2 Y',barSizeSetting='1 day',
+                                           whatToShow='TRADES',useRTH=True,formatDate=1,keepUpToDate=False,timeout=8.5))])
 
     async def test_watchdog_late_start_disconnect_and_reconnect(self):
         with patch.dict('os.environ',{'TRADER_IB_ENABLED':'0'}):
@@ -381,7 +412,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(report['matches'],1); self.assertEqual(self.call(c,'signals'),[])
         copied=self.call(c,'scan_watchlists',{'scan_id':report['id'],'source':'matched','name':'Review later'})
         self.assertEqual(copied['symbols'],['WASH'])
-        self.wait_scan(c,self.call(c,'scan',{**opts,'universe':'saved:'+copied['id']}))
+        self.wait_scan(c,self.call(c,'scan',{**opts,'universe':'saved:'+copied['id'],'symbols':''}))
         sig=self.call(c,'signals')[0]; self.assertEqual(sig['scan']['grade'],1)
         self.call(c,'signal',{'id':sig['id'],'note':'Keep this review','status':'Verified'})
         self.wait_scan(c,self.call(c,'scan',{**opts,'grade':4}))
@@ -534,6 +565,106 @@ class ApiTests(unittest.TestCase):
             result=self.run_direct_scan('truncate',feed,['TRUNC'])['report']
         self.assertEqual(result['history_requests'],2)
         self.assertEqual(feed.calls[1],scanning.history_request(tuple(b['date'] for b in bars[-50:-20]),'2026-03-31'))
+
+    def test_spy_scope_cold_capitulation_and_warm_all_strategies(self):
+        c=self.client(); self.call(c,'signup',{'name':'scope','password':'coverage-test-password'})
+        day='2026-12-23'; bars=session_bars(day,480)
+        class Feed:
+            connected=True
+            calls=[]
+            def history(self,key,*,duration,end,timeout):
+                self.calls.append((key,duration,end))
+                broker.check_daily_duration(duration)
+                return bars
+        feed=Feed()
+        with patch.object(scanning,'exchange_now',return_value=datetime(2026,12,24,15,tzinfo=timezone.utc)), patch.object(app,'BROKER',feed), patch.object(universes,'members') as members:
+            self.call(c,'scan',dict(strategy='cap',symbols='SPY',universe='sp500',date=day,fetch=True),400)
+            first=self.wait_job(c,self.call(c,'scan',dict(strategy='cap',symbols='SPY',date=day,grade=3,fetch=True)))
+            self.assertEqual((first['state'],first['checked'],first['total']),('done',1,1))
+            self.assertEqual(first['scope']['symbols'],['SPY'])
+            self.assertEqual(first['report']['session'],day)
+            report=self.wait_scan(c,self.call(c,'scan',dict(symbols='SPY',date=day,grade=3,fetch=True)))
+            self.assertEqual((report['checked'],report['history_requests'],report['broker_cache_reused']),(1,0,1))
+            with s.db() as db: db.execute("DELETE FROM broker_history WHERE symbol='SPY'")
+            cold=self.wait_scan(c,self.call(c,'scan',dict(symbols='SPY',date=day,grade=3,fetch=True)))
+            self.assertEqual((cold['checked'],cold['history_requests'],cold['benchmark']),(1,1,'SPY'))
+            members.assert_not_called()
+        self.assertEqual(feed.calls,[('SPY','2 Y','20261224-05:00:00')]*2)
+
+    def test_full_sp500_scope_refreshes_only_missing_session(self):
+        c=self.client(); self.call(c,'signup',{'name':'refresh503','password':'coverage-test-password'})
+        day='2026-12-23'; bars=session_bars(day,261)
+        symbols=[f'T{i:03d}' for i in range(503)]
+        class Feed:
+            connected=True
+            calls=[]
+            def history(self,key,*,duration,end,timeout):
+                self.calls.append((key,duration,end))
+                broker.check_daily_duration(duration)
+                return bars if duration=='2 Y' else bars[-1:]
+        feed=Feed()
+        with s.db() as db:
+            for key in symbols[1:]: s.put_broker_history(db,key,dict(bars=bars[:-1],source='IBKR daily history'))
+        with patch.object(scanning,'exchange_now',return_value=datetime(2026,12,24,15,tzinfo=timezone.utc)), patch.object(universes,'members',return_value=(symbols,'S&P 500',False)), patch.object(app,'BROKER',feed), patch.multiple(scanning,REQUESTS_PER_SECOND=10000,NEXT_REQUEST=0):
+            args=dict(strategy='cap',universe='sp500',date=day,fetch=True)
+            report=self.wait_scan(c,self.call(c,'scan',args))
+            self.assertEqual((report['checked'],report['history_requests'],report['incremental']),(503,503,502))
+            repeat=self.wait_scan(c,self.call(c,'scan',args))
+            self.assertEqual((repeat['checked'],repeat['history_requests']),(503,0))
+        expected={(key,'2 D' if i else '2 Y','20261224-05:00:00') for i,key in enumerate(symbols)}
+        self.assertEqual(set(feed.calls),expected)
+
+    def test_request_rejection_reports_actual_error_without_repeating_503_times(self):
+        c=self.client(); self.call(c,'signup',{'name':'validation','password':'coverage-test-password'})
+        symbols=[f'T{i:03d}' for i in range(503)]
+        class Feed:
+            connected=True
+            calls=[]
+            def history(self,key,*,duration,end,timeout):
+                self.calls.append((key,duration))
+                raise broker.history_error(321,'Historical data request for durations longer than 12 months must be made in years.')
+        feed=Feed()
+        with patch.object(universes,'members',return_value=(symbols,'S&P 500',False)), patch.object(app,'BROKER',feed), patch.object(s,'cached_broker_history',return_value=None), patch.multiple(scanning,REQUESTS_PER_SECOND=10000,NEXT_REQUEST=0):
+            j=self.wait_job(c,self.call(c,'scan',dict(strategy='cap',universe='sp500',date='2026-03-31',fetch=True,history_source='ibkr')))
+        self.assertEqual((j['state'],j['checked'],j['total']),('error',0,503))
+        self.assertEqual(len(j['blockers']),503)
+        self.assertLessEqual(len(feed.calls),scanning.HISTORY_WORKERS)
+        self.assertEqual(j['blockers'][-1]['request']['duration'],'2 Y')
+        self.assertEqual(j['blockers'][-1]['provider_error']['code'],321)
+        self.assertIn('must be made in years',j['blockers'][-1]['provider_error']['detail'])
+        self.assertIn('Main blocker',j['message'])
+        self.assertEqual(self.call(c,'scan_runs'),[])
+
+    def test_explicit_ibkr_history_selection_does_not_overwrite_private_csv(self):
+        c=self.client(); self.call(c,'signup',{'name':'sourcetest','password':'coverage-test-password'})
+        bars=session_bars()
+        with s.db() as db:
+            s.put(db,'sourcetest','history',dict(source='Imported CSV',bars=bars[:-1]),'SPY')
+            s.put_broker_history(db,'SPY',dict(source='IBKR daily history',bars=bars))
+        args=dict(strategy='smr',symbols='SPY',date=bars[-1]['date'],fetch=False)
+        preferred=self.wait_job(c,self.call(c,'scan',args))
+        self.assertEqual(preferred['state'],'error')
+        self.assertEqual(preferred['checked'],0)
+        report=self.wait_scan(c,self.call(c,'scan',dict(args,history_source='ibkr')))
+        self.assertEqual((report['checked'],report['history_source'],report['data_sources']),(1,'ibkr',{'IBKR daily history':1}))
+        self.assertEqual(self.call(c,'history?symbol=SPY&history_source=ibkr')['bars'],bars)
+        self.assertEqual(self.call(c,'history?symbol=SPY')['bars'],bars[:-1])
+
+    def test_invalid_bar_does_not_discard_valid_download_and_repairs_gap(self):
+        bars=session_bars(); index=55
+        class Feed:
+            connected=True
+            calls=[]
+            def history(self,key,*,duration,end,timeout):
+                self.calls.append((duration,end))
+                if len(self.calls)==1: return bars[:index]+[dict(bars[index],volume=-1)]+bars[index+1:]
+                return [bars[index]]
+        feed=Feed()
+        with patch.multiple(scanning,REQUESTS_PER_SECOND=1000,NEXT_REQUEST=0):
+            result=self.run_direct_scan('invalidbar',feed,['INVALID'])['report']
+        self.assertEqual((result['checked'],result['invalid_ibkr_bars'],result['history_requests']),(1,1,2))
+        self.assertEqual(feed.calls[1],scanning.history_request((bars[index]['date'],),'2026-12-24'))
+        with s.db() as db: self.assertEqual(s.cached_broker_history(db,'INVALID')['bars'],bars)
 
     def test_unresolved_scan_saves_no_signals_reports_or_watchlists(self):
         c=self.client(); self.call(c,'signup',{'name':'coverage','password':'coverage-test-password'})
